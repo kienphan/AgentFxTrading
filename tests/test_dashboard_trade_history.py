@@ -215,3 +215,67 @@ def test_api_sync_manual_trades_endpoint(monkeypatch):
     data = resp.json()
     assert data["success"] is True
     assert data["synced_count"] == 0
+
+
+# --- Daily P&L day buckets ---------------------------------------------------------------
+
+UTC_DAY_ACCOUNT = "test-utc-day-acc"
+UTC_DAY_BOT = "test-utc-day-bot"
+
+
+@pytest.fixture
+def utc_boundary_trades():
+    """Two closed trades straddling UTC midnight: yesterday 23:30 UTC and today 00:30 UTC.
+
+    cTrader and the cBots settle days in UTC, so these are two different days there even though
+    both fall on the same Vietnam day. This pins the chart/KPI to the broker's days.
+    """
+    import datetime as _dt
+
+    today = _dt.datetime.now(_dt.timezone.utc).date()
+    yesterday = today - _dt.timedelta(days=1)
+    rows = [
+        (f"{yesterday.isoformat()} 23:30:00", 10.0),
+        (f"{today.isoformat()} 00:30:00", -4.0),
+    ]
+    conn = get_db_connection()
+    try:
+        conn.execute("DELETE FROM positions WHERE account_id = ?", (UTC_DAY_ACCOUNT,))
+        for ts, pnl in rows:
+            conn.execute(
+                """INSERT INTO positions (bot_id, symbol, side, volume, entry_price, sl_pips, tp_pips,
+                                          entry_time, exit_time, exit_price, pnl, status, account_id)
+                   VALUES (?, 'XAUUSD', 'buy', 0.01, 1.0, 20, 40, ?, ?, 1.0, ?, 'closed', ?)""",
+                (UTC_DAY_BOT, f"{yesterday.isoformat()} 22:00:00", ts, pnl, UTC_DAY_ACCOUNT),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    yield today, yesterday
+    conn = get_db_connection()
+    try:
+        conn.execute("DELETE FROM positions WHERE account_id = ?", (UTC_DAY_ACCOUNT,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_daily_pnl_history_buckets_by_utc_day_not_vietnam_day(utc_boundary_trades):
+    from app.dashboard import get_daily_pnl_history
+
+    today, yesterday = utc_boundary_trades
+    history = get_daily_pnl_history(days=2, account_id=UTC_DAY_ACCOUNT)
+
+    assert [(h["date"], h["pnl"], h["trades"]) for h in history] == [
+        (yesterday.isoformat(), 10.0, 1),
+        (today.isoformat(), -4.0, 1),
+    ]
+
+
+def test_daily_pnl_kpi_counts_only_the_current_utc_day(utc_boundary_trades):
+    from app.dashboard import get_portfolio_summary
+
+    summary = get_portfolio_summary(account_id=UTC_DAY_ACCOUNT)
+
+    assert summary["daily_pnl"] == -4.0
+    assert summary["trades_today"] == 1

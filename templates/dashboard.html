@@ -158,7 +158,7 @@
                         <div id="open-positions" class="kpi-value">{{ summary.open_positions }}</div>
                     </div>
                     <div class="kpi-card">
-                        <div class="kpi-label">Daily P&amp;L</div>
+                        <div class="kpi-label" title="Ngày chốt sổ theo giờ server cTrader (UTC)">Daily P&amp;L (UTC)</div>
                         <div id="daily-pnl" class="kpi-value {% if summary.daily_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{% if summary.daily_pnl > 0 %}+{% endif %}${{ summary.daily_pnl }}</div>
                     </div>
                     <div class="kpi-card">
@@ -451,7 +451,7 @@
                 <div class="analytics-grid">
                     <section class="panel chart-panel">
                         <div class="panel-header">
-                            <span class="panel-title"><i data-lucide="bar-chart-3" class="panel-icon text-green"></i> Daily P&amp;L (30 Days)</span>
+                            <span class="panel-title"><i data-lucide="bar-chart-3" class="panel-icon text-green"></i> Daily P&amp;L (30 Days &middot; UTC)</span>
                         </div>
                         <div class="panel-body panel-body--chart">
                             <canvas id="pnl-chart"></canvas>
@@ -459,7 +459,7 @@
                     </section>
                     <section class="panel chart-panel">
                         <div class="panel-header">
-                            <span class="panel-title"><i data-lucide="trending-up" class="panel-icon text-cyan"></i> Cumulative Equity Curve</span>
+                            <span class="panel-title"><i data-lucide="trending-up" class="panel-icon text-cyan"></i> Cumulative Equity Curve (UTC)</span>
                         </div>
                         <div class="panel-body panel-body--chart">
                             <canvas id="equity-chart"></canvas>

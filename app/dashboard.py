@@ -14,7 +14,7 @@ import json
 import asyncio
 import math
 import re
-from datetime import datetime, date, time, timedelta, timezone
+from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
 from app.accounts import get_account_registry
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
@@ -41,30 +41,6 @@ def format_vn_time(ts: Optional[str]) -> Optional[str]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
-
-
-def _vn_day_bounds(day: date) -> tuple:
-    """UTC text bounds [start, end) of a Vietnam-time calendar day, in the DB timestamp format.
-
-    The positions table stores UTC text; a Vietnam day starts at 17:00 UTC the day before, so
-    every day bucket on the dashboard uses these bounds instead of DATE() on the UTC value.
-    """
-    start = datetime.combine(day, time.min, tzinfo=VN_TZ).astimezone(timezone.utc)
-    end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=VN_TZ).astimezone(timezone.utc)
-    return start.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _vn_date(ts) -> Optional[str]:
-    """The Vietnam-time day ('YYYY-MM-DD') a UTC DB timestamp falls in; None if unparseable."""
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(ts))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(VN_TZ).date().isoformat()
 
 
 def format_duration(entry_ts: Optional[str], exit_ts: Optional[str]) -> Optional[str]:
@@ -248,9 +224,9 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
         cursor = conn.execute(f"SELECT COUNT(*) FROM positions WHERE status = 'open'{account_filter}", tuple(params))
         open_positions = cursor.fetchone()[0]
         
-        # Today's stats directly from positions, on the Vietnam-time day the UI shows
-        today_vn = datetime.now(timezone.utc).astimezone(VN_TZ).date()
-        day_start, day_end = _vn_day_bounds(today_vn)
+        # Today's stats directly from positions, on the broker's UTC settlement day: cTrader and
+        # the cBots log in UTC, so this matches the platform statement.
+        today = datetime.now(timezone.utc).date().isoformat()
         cursor = conn.execute(
             f"""
             SELECT 
@@ -258,11 +234,9 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END), 0)
             FROM positions 
-            WHERE status = 'closed'
-              AND COALESCE(exit_time, entry_time) >= ?
-              AND COALESCE(exit_time, entry_time) < ?{account_filter}
+            WHERE status = 'closed' AND DATE(COALESCE(exit_time, entry_time)) = ?{account_filter}
             """,
-            (day_start, day_end, *params)
+            (today, *params)
         )
         row = cursor.fetchone()
         daily_pnl = row[0] if row and row[0] is not None else 0
@@ -437,29 +411,27 @@ def get_trade_history(account_id: str = "all", page: int = 1, page_size: int = 1
 
 
 def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]:
-    """Get daily P&L for the last N Vietnam-time days directly from positions (single source of truth).
+    """Get daily P&L for the last N broker (UTC) days directly from positions (single source of truth).
 
-    A trade belongs to the Vietnam-time day it closed on — the day the dashboard's trade list and
-    leaderboard filters show — not the UTC date its timestamp carries, so a trade closed at 06:00
-    Vietnam lands on today instead of the UTC day before.
+    A trade belongs to the UTC day it closed on — the broker's own settlement day, which cTrader
+    and the cBot logs use — so each bar matches the platform statement. The Recent Trades table
+    still renders the same timestamps in Vietnam time, so a trade after 00:00 VN can sit in the
+    previous bar.
     """
     days = max(1, int(days))
-    today_vn = datetime.now(timezone.utc).astimezone(VN_TZ).date()
-    first_vn = today_vn - timedelta(days=days - 1)
-    window_start, _ = _vn_day_bounds(first_vn)
-    _, window_end = _vn_day_bounds(today_vn)
-
     conn = get_db()
-    buckets: Dict[str, Dict[str, Any]] = {}
+    conn.row_factory = sqlite3.Row
+    history = []
     try:
         query = """
-            SELECT COALESCE(exit_time, entry_time) AS ts, pnl
+            SELECT
+                DATE(COALESCE(exit_time, entry_time)) as date,
+                SUM(pnl) as pnl,
+                COUNT(*) as trades
             FROM positions
             WHERE status = 'closed'
-              AND COALESCE(exit_time, entry_time) >= ?
-              AND COALESCE(exit_time, entry_time) < ?
         """
-        params = [window_start, window_end]
+        params = []
         if account_id in ("demo", "live"):
             query += " AND account_id IN (SELECT account_id FROM accounts WHERE account_type = ? AND is_configured = 1)"
             params.append(account_id)
@@ -467,20 +439,19 @@ def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]
             query += " AND account_id = ?"
             params.append(account_id)
 
+        query += " GROUP BY DATE(COALESCE(exit_time, entry_time)) ORDER BY date DESC LIMIT ?"
+        params.append(days)
+
         cursor = conn.execute(query, tuple(params))
         for row in cursor.fetchall():
-            day = _vn_date(row["ts"])
-            if not day:
-                continue
-            bucket = buckets.setdefault(day, {"date": day, "pnl": 0.0, "trades": 0})
-            bucket["pnl"] += row["pnl"] or 0
-            bucket["trades"] += 1
+            history.append({
+                "date": row["date"],
+                "pnl": round(row["pnl"], 2) if row["pnl"] is not None else 0,
+                "trades": row["trades"]
+            })
     finally:
         conn.close()
-    return [
-        {"date": day, "pnl": round(b["pnl"], 2), "trades": b["trades"]}
-        for day, b in sorted(buckets.items())
-    ]
+    return list(reversed(history))  # Reverse to chronological order
 
 
 # --- In-Memory Store for AI Decisions (Mini-Feed) ---
