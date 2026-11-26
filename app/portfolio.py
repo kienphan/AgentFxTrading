@@ -588,6 +588,35 @@ class PortfolioManager:
         finally:
             conn.close()
 
+    def update_position_levels(self, row_id: int, sl_price: Optional[float] = None,
+                               tp_price: Optional[float] = None) -> bool:
+        """Store a dashboard-applied SL/TP on the open row.
+
+        The owning bot overwrites these with its next live report; a manual position has no
+        bot report, so this row is what the dashboard shows.
+        """
+        assignments, values = [], []
+        if sl_price is not None:
+            assignments.append("sl_price = ?")
+            values.append(sl_price)
+        if tp_price is not None:
+            assignments.append("tp_price = ?")
+            values.append(tp_price)
+        if not assignments:
+            return False
+        conn = self._get_conn()
+        try:
+            cur = conn.execute(
+                f"UPDATE positions SET {', '.join(assignments)} WHERE id = ? AND status = 'open'",
+                tuple(values) + (row_id,))
+            conn.commit()
+            return cur.rowcount > 0
+        except Exception as e:
+            logger.error(f"Failed to update levels for position {row_id}: {e}")
+            return False
+        finally:
+            conn.close()
+
     def open_position_counts(self) -> Dict[str, int]:
         """Open positions per bot_id, in one query (the Bots tab lists every container)."""
         conn = self._get_conn()

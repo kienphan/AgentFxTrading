@@ -117,3 +117,28 @@ def test_flowrsi_reports_the_manual_close_reason():
     body = _method(_src("FlowRsiBot.cs"), "private void OnPositionClosed(PositionClosedEventArgs args)")
     assert "_closeReasons.TryGetValue(pos.Id, out botReason)" in body
     assert "reason = hasBotReason ? botReason :" in body
+
+
+LEVEL_BOTS = [*BOTS] + (["HolyBot.cs"] if (CBOT / "HolyBot.cs").exists() else [])
+
+
+@pytest.mark.parametrize("name", LEVEL_BOTS)
+def test_modify_sl_tp_command_is_handled(name):
+    src = _src(name)
+    body = _method(src, "private void ExecuteDashboardCommand(")
+    assert 'if (cmd.action == "modify_sl_tp")' in body
+    assert "ExecuteSetLevelsCommand(baseUrl, cmd);" in body
+    assert "public double? sl_price { get; set; }" in src
+    assert "public double? tp_price { get; set; }" in src
+
+
+@pytest.mark.parametrize("name", LEVEL_BOTS)
+def test_modify_sl_tp_sets_broker_levels_on_account_positions(name):
+    body = _method(_src(name), "private void ExecuteSetLevelsCommand(")
+    # Any position on the account, not only this bot's: an owner that predates command polling
+    # cannot receive the command, so a same-account polling bot applies it.
+    assert "Positions.FirstOrDefault(p => p.Id == cmd.position_id.Value)" in body
+    assert "ModifyStopLossPrice(cmd.sl_price.Value)" in body
+    assert "ModifyTakeProfitPrice(cmd.tp_price.Value)" in body
+    assert "cmd.sl_price.Value >= Symbol.Bid" in body
+    assert "cmd.tp_price.Value <= Symbol.Bid" in body

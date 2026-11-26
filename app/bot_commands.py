@@ -1,4 +1,5 @@
-"""Commands the dashboard sends to a cBot: close one position, or close all of the bot's positions.
+"""Commands the dashboard sends to a cBot: close one position, close all of the bot's positions,
+or set SL/TP on one open position.
 
 The server cannot reach a cBot, so each bot polls GET /api/cbot/commands every 2 s (its
 CommandPollMs) and reports back on POST /api/cbot/commands/{id}/result. The queue lives in this
@@ -17,6 +18,7 @@ that never asks (NOT POLLING): its Close / Close & Stop would only expire.
 """
 
 import asyncio
+import math
 import threading
 import time
 import uuid
@@ -30,8 +32,9 @@ WAIT_POLL_S = 0.5             # wait_for_final's polling interval
 CLOSE_AND_STOP_WAIT_S = 20.0  # how long Close & Stop waits for the bot's close_all result
 POLL_STALE_S = 10.0           # no poll for longer than this -> the Bots tab shows NOT POLLING
 
-ACTIONS = ("close_position", "close_all")
+ACTIONS = ("close_position", "close_all", "modify_sl_tp")
 FINAL_STATUSES = ("done", "failed", "expired", "unconfirmed")
+LEVEL_ACTIONS = ("modify_sl_tp",)
 
 
 class CommandNotFound(KeyError):
@@ -49,6 +52,9 @@ class Command:
     action: str
     position_id: Optional[int]
     created_at: float
+    sl_price: Optional[float] = None
+    tp_price: Optional[float] = None
+    row_id: Optional[int] = None     # dashboard row id, for the server-side DB update; not sent to the bot
     status: str = "pending"
     message: str = ""
     closed: int = 0
@@ -57,12 +63,20 @@ class Command:
     finished_at: Optional[float] = None
 
     def for_bot(self) -> Dict:
-        return {"id": self.id, "action": self.action, "position_id": self.position_id}
+        payload = {"id": self.id, "action": self.action, "position_id": self.position_id}
+        if self.action in LEVEL_ACTIONS:
+            payload["sl_price"] = self.sl_price
+            payload["tp_price"] = self.tp_price
+        return payload
 
     def for_dashboard(self) -> Dict:
-        return {"id": self.id, "bot_id": self.bot_id, "action": self.action,
-                "position_id": self.position_id, "status": self.status, "message": self.message,
-                "closed": self.closed, "failed": self.failed}
+        payload = {"id": self.id, "bot_id": self.bot_id, "action": self.action,
+                   "position_id": self.position_id, "status": self.status, "message": self.message,
+                   "closed": self.closed, "failed": self.failed}
+        if self.action in LEVEL_ACTIONS:
+            payload["sl_price"] = self.sl_price
+            payload["tp_price"] = self.tp_price
+        return payload
 
 
 class CommandQueue:
@@ -74,21 +88,32 @@ class CommandQueue:
         self._commands: Dict[str, Command] = {}
         self._last_poll: Dict[str, float] = {}
 
-    def enqueue(self, bot_id: str, action: str, position_id: Optional[int] = None) -> Command:
+    def enqueue(self, bot_id: str, action: str, position_id: Optional[int] = None,
+                sl_price: Optional[float] = None, tp_price: Optional[float] = None,
+                row_id: Optional[int] = None) -> Command:
         """Queue a command; the same one still in flight (a double click) is returned instead."""
         if action not in ACTIONS:
             raise ValueError(f"unknown action {action!r}")
-        if action == "close_position" and position_id is None:
-            raise ValueError("close_position needs a position_id")
+        if action in ("close_position", "modify_sl_tp") and position_id is None:
+            raise ValueError(f"{action} needs a position_id")
+        if action in LEVEL_ACTIONS:
+            if sl_price is None and tp_price is None:
+                raise ValueError("modify_sl_tp needs sl_price and/or tp_price")
+            for name, value in (("sl_price", sl_price), ("tp_price", tp_price)):
+                if value is not None and (not math.isfinite(value) or value <= 0):
+                    raise ValueError(f"{name} must be a positive finite price")
         with self._lock:
             now = self._clock()
             self._age_all(now)
             for cmd in self._commands.values():
+                same_levels = (action not in LEVEL_ACTIONS
+                               or (cmd.sl_price == sl_price and cmd.tp_price == tp_price))
                 if (cmd.bot_id == bot_id and cmd.action == action and cmd.position_id == position_id
-                        and cmd.status in ("pending", "delivered")):
+                        and same_levels and cmd.status in ("pending", "delivered")):
                     return replace(cmd)
             cmd = Command(id=uuid.uuid4().hex, bot_id=bot_id, action=action,
-                          position_id=position_id, created_at=now)
+                          position_id=position_id, created_at=now, sl_price=sl_price,
+                          tp_price=tp_price, row_id=row_id)
             self._commands[cmd.id] = cmd
             return replace(cmd)
 

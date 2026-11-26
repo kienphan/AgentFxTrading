@@ -2659,6 +2659,8 @@ namespace cAlgo.Robots
             public string id { get; set; }
             public string action { get; set; }
             public long? position_id { get; set; }
+            public double? sl_price { get; set; }
+            public double? tp_price { get; set; }
         }
 
         private class DashboardCommandPoll
@@ -2747,9 +2749,14 @@ namespace cAlgo.Robots
             try { http.Dispose(); } catch { }
         }
 
-        /// <summary>Runs on the cBot thread. Closes only this bot's own positions.</summary>
+        /// <summary>Runs on the cBot thread. Closes this bot's positions or sets SL/TP on any account position.</summary>
         private void ExecuteDashboardCommand(string baseUrl, DashboardCommand cmd)
         {
+            if (cmd.action == "modify_sl_tp")
+            {
+                ExecuteSetLevelsCommand(baseUrl, cmd);
+                return;
+            }
             var own = GetBotPositions();
             List<Position> targets;
             if (cmd.action == "close_all")
@@ -2788,6 +2795,102 @@ namespace cAlgo.Robots
             string message = errors.Count == 0 ? $"closed {closed}" : $"closed {closed}, failed: {string.Join(", ", errors)}";
             Print($"[Dashboard] {cmd.action}: {message}");
             PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, closed, errors.Count);
+        }
+
+        /// <summary>Runs on the cBot thread. Sets SL/TP on one open position on this account.</summary>
+        private void ExecuteSetLevelsCommand(string baseUrl, DashboardCommand cmd)
+        {
+            if (!cmd.position_id.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "missing position id", 0, 1);
+                return;
+            }
+            if (!cmd.sl_price.HasValue && !cmd.tp_price.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "no SL or TP price supplied", 0, 1);
+                return;
+            }
+            if ((cmd.sl_price.HasValue && cmd.sl_price.Value <= 0) ||
+                (cmd.tp_price.HasValue && cmd.tp_price.Value <= 0))
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "SL/TP prices must be positive", 0, 1);
+                return;
+            }
+
+            // Positions is the whole account, not only this bot's: a bot that is still running
+            // can apply levels for a position opened by an older build that does not poll.
+            var pos = Positions.FirstOrDefault(p => p.Id == cmd.position_id.Value);
+            if (pos == null)
+            {
+                Print($"[Dashboard] SL/TP #{cmd.position_id}: not among open positions on this account");
+                PostCommandResult(baseUrl, cmd.id, "failed",
+                    $"position {cmd.position_id} not found among open positions on this account", 0, 1);
+                return;
+            }
+
+            // Own-symbol levels are checked on the live quote; for another symbol the broker is
+            // the authority, since this bot only streams its chart symbol.
+            if (pos.SymbolName == SymbolName)
+            {
+                bool isBuy = pos.TradeType == TradeType.Buy;
+                string sideError = null;
+                if (cmd.sl_price.HasValue)
+                {
+                    if (isBuy && cmd.sl_price.Value >= Symbol.Bid)
+                        sideError = $"SL {cmd.sl_price.Value} must be below bid {Symbol.Bid}";
+                    else if (!isBuy && cmd.sl_price.Value <= Symbol.Ask)
+                        sideError = $"SL {cmd.sl_price.Value} must be above ask {Symbol.Ask}";
+                }
+                if (sideError == null && cmd.tp_price.HasValue)
+                {
+                    if (isBuy && cmd.tp_price.Value <= Symbol.Bid)
+                        sideError = $"TP {cmd.tp_price.Value} must be above bid {Symbol.Bid}";
+                    else if (!isBuy && cmd.tp_price.Value >= Symbol.Ask)
+                        sideError = $"TP {cmd.tp_price.Value} must be below ask {Symbol.Ask}";
+                }
+                if (sideError != null)
+                {
+                    PostCommandResult(baseUrl, cmd.id, "failed", sideError, 0, 1);
+                    return;
+                }
+            }
+
+            var applied = new List<string>();
+            var errors = new List<string>();
+            if (cmd.sl_price.HasValue)
+            {
+                // A no-op Modify returns InvalidRequest at the broker, and the modal submits
+                // both prefilled fields even when the operator changed only one.
+                if (pos.StopLoss.HasValue && Math.Abs(pos.StopLoss.Value - cmd.sl_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var slResult = pos.ModifyStopLossPrice(cmd.sl_price.Value);
+                    if (slResult != null && slResult.IsSuccessful) applied.Add($"SL={cmd.sl_price.Value}");
+                    else errors.Add($"SL {(slResult != null ? slResult.Error.ToString() : "no result")}");
+                }
+            }
+            if (cmd.tp_price.HasValue)
+            {
+                if (pos.TakeProfit.HasValue && Math.Abs(pos.TakeProfit.Value - cmd.tp_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var tpResult = pos.ModifyTakeProfitPrice(cmd.tp_price.Value);
+                    if (tpResult != null && tpResult.IsSuccessful) applied.Add($"TP={cmd.tp_price.Value}");
+                    else errors.Add($"TP {(tpResult != null ? tpResult.Error.ToString() : "no result")}");
+                }
+            }
+
+            string message = errors.Count == 0
+                ? (applied.Count > 0 ? $"#{pos.Id} {string.Join(" ", applied)}" : $"#{pos.Id} unchanged")
+                : $"#{pos.Id} set {string.Join(" ", applied)}; failed: {string.Join(", ", errors)}";
+            Print($"[Dashboard] modify_sl_tp: {message}");
+            PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, 0, errors.Count == 0 ? 0 : 1);
         }
 
         private void PostCommandResult(string baseUrl, string commandId, string status, string message, int closed, int failed)

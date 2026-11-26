@@ -73,6 +73,7 @@ AgentFxTrading is an **autonomous forex trading system** that combines the power
 - **Currency Exposure Control**: Prevents over-exposure to single currency
 - **Correlation Detection**: Blocks highly correlated positions
 - **Daily Loss Limits**: Automatic trading halt after max loss
+- **Manual SL/TP from the Dashboard**: Set a stop or target on any open position without leaving the dashboard; a command-polling bot on the same account applies it at the broker. The position's own break-even/trailing can move the stop afterwards.
 - **Dynamic Multi-Asset Precision**: Real-time decimal scaling (5 decimals for Forex, 3 for JPY pairs, 2 for Gold, Indices, and Crypto) preventing flatline prompt distortion
 - **True ATR Scaling**: Automated normalization of raw volatility units to pips across all symbols for precise LLM evaluation
 - **Multi-Asset Cycle Gate**: Smart overextension filtering for Crypto (`BTC`, `ETH`, `SOL`, `XRP`), Gold, Indices, and Forex

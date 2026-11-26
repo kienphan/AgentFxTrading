@@ -211,6 +211,82 @@ def test_close_position_handler_runs_off_the_event_loop():
     assert not inspect.iscoroutinefunction(dashboard_module.api_close_position)
 
 
+def test_levels_queue_a_modify_for_that_bot(fake_docker, bot_config, cleanup_positions):
+    row_id = _open_position(ctrader_id=900020)
+    r = client.post(f"/api/positions/{row_id}/levels", json={"sl_price": 1990.5, "tp_price": 2050.0})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["success"] is True and body["status"] == "pending" and body["bot_id"] == NAME
+    assert _poll(NAME)["commands"] == [{"id": body["command_id"], "action": "modify_sl_tp",
+                                        "position_id": 900020, "sl_price": 1990.5, "tp_price": 2050.0}]
+
+
+def test_levels_are_written_when_the_bot_reports_done(fake_docker, bot_config, cleanup_positions):
+    row_id = _open_position(ctrader_id=900021)
+    pm = get_portfolio_manager()
+    cache_key = "ctrader:900021"
+    cache = getattr(pm, "_bot_positions_cache", None)
+    if cache is None:
+        pm._bot_positions_cache = cache = {}
+    cache[cache_key] = {"tp_price": 2000.0, "sl_price": None}
+    try:
+        cmd_id = client.post(f"/api/positions/{row_id}/levels",
+                             json={"sl_price": 1990.5, "tp_price": 2050.0}).json()["command_id"]
+        _poll(NAME)
+        r = client.post(f"/api/cbot/commands/{cmd_id}/result",
+                        json={"bot_id": NAME, "status": "done", "message": "levels set"})
+        assert r.status_code == 200, r.text
+        conn = pm._get_conn()
+        try:
+            row = conn.execute("SELECT sl_price, tp_price FROM positions WHERE id = ?", (row_id,)).fetchone()
+        finally:
+            conn.close()
+        assert (row["sl_price"], row["tp_price"]) == (1990.5, 2050.0)
+        # get_active_positions prefers this cache over the row: refresh it immediately too.
+        assert (pm._bot_positions_cache[cache_key]["sl_price"],
+                pm._bot_positions_cache[cache_key]["tp_price"]) == (1990.5, 2050.0)
+    finally:
+        pm._bot_positions_cache.pop(cache_key, None)
+
+
+def test_levels_can_set_only_one_side(fake_docker, bot_config, cleanup_positions):
+    row_id = _open_position(ctrader_id=900022)
+    body = client.post(f"/api/positions/{row_id}/levels", json={"tp_price": 2050.0}).json()
+    assert _poll(NAME)["commands"] == [{"id": body["command_id"], "action": "modify_sl_tp",
+                                        "position_id": 900022, "sl_price": None, "tp_price": 2050.0}]
+
+
+@pytest.mark.parametrize("payload", [
+    {},
+    {"sl_price": 0, "tp_price": None},
+    {"sl_price": None, "tp_price": -5},
+    {"sl_price": "not-a-price", "tp_price": None},
+])
+def test_levels_refuse_invalid_prices(fake_docker, bot_config, cleanup_positions, payload):
+    row_id = _open_position(ctrader_id=900023)
+    r = client.post(f"/api/positions/{row_id}/levels", json=payload)
+    assert r.status_code == 422
+    assert _poll(NAME)["commands"] == []
+
+
+def test_levels_need_a_ctrader_id(fake_docker, bot_config, cleanup_positions):
+    row_id = _open_position(ctrader_id=None)
+    r = client.post(f"/api/positions/{row_id}/levels", json={"sl_price": 1990.0})
+    assert r.status_code == 409 and "cTrader" in r.json()["message"]
+
+
+def test_levels_are_refused_when_no_supported_bot_runs(fake_docker, bot_config, cleanup_positions):
+    fake_docker.status = "exited"
+    row_id = _open_position(ctrader_id=900024)
+    r = client.post(f"/api/positions/{row_id}/levels", json={"sl_price": 1990.0})
+    assert r.status_code == 409 and "command-polling" in r.json()["message"]
+    assert _poll(NAME)["commands"] == []
+
+
+def test_levels_handler_runs_off_the_event_loop():
+    assert not inspect.iscoroutinefunction(dashboard_module.api_set_position_levels)
+
+
 # --- container controls -------------------------------------------------------------------------
 
 def _bot(name):

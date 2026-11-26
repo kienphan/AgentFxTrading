@@ -38,6 +38,38 @@ def test_a_command_is_handed_out_once(queue):
     assert queue.get(cmd.id).status == "delivered"
 
 
+def test_a_modify_command_carries_its_levels(queue):
+    cmd = queue.enqueue("bot-a", "modify_sl_tp", 111, sl_price=2000.5, tp_price=2050.0, row_id=7)
+    taken = queue.take_pending("bot-a")
+    assert taken[0].for_bot() == {"id": cmd.id, "action": "modify_sl_tp", "position_id": 111,
+                                  "sl_price": 2000.5, "tp_price": 2050.0}
+    assert taken[0].row_id == 7                       # server-side DB hint, never sent to the bot
+    assert taken[0].for_dashboard()["sl_price"] == 2000.5
+
+
+def test_a_double_click_with_different_levels_is_a_new_command(queue):
+    first = queue.enqueue("bot-a", "modify_sl_tp", 111, sl_price=2000.0, tp_price=None)
+    assert queue.enqueue("bot-a", "modify_sl_tp", 111, sl_price=2000.0, tp_price=None).id == first.id
+    assert queue.enqueue("bot-a", "modify_sl_tp", 111, sl_price=2001.0, tp_price=None).id != first.id
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"sl_price": None, "tp_price": None},
+    {"sl_price": 0, "tp_price": None},
+    {"sl_price": None, "tp_price": -1.0},
+    {"sl_price": float("nan"), "tp_price": None},
+    {"sl_price": float("inf"), "tp_price": None},
+])
+def test_modify_needs_a_finite_positive_level(queue, kwargs):
+    with pytest.raises(ValueError):
+        queue.enqueue("bot-a", "modify_sl_tp", 111, **kwargs)
+
+
+def test_modify_needs_a_position(queue):
+    with pytest.raises(ValueError):
+        queue.enqueue("bot-a", "modify_sl_tp", None, sl_price=2000.0)
+
+
 def test_commands_go_only_to_their_bot(queue):
     queue.enqueue("bot-a", "close_all")
     assert queue.take_pending("bot-b") == []

@@ -74,6 +74,7 @@ AgentFxTrading là **hệ thống giao dịch forex tự động** kết hợp s
 - **Kiểm Soát Phơi Nhiễm Tiền Tệ**: Ngăn chặn phơi nhiễm quá mức vào một tiền tệ
 - **Phát Hiện Tương Quan**: Chặn các vị thế có tương quan cao
 - **Giới Hạn Lỗ Hàng Ngày**: Tự động dừng giao dịch sau khi lỗ tối đa
+- **Chỉnh SL/TP Từ Dashboard**: Đặt stop loss hoặc take profit cho bất kỳ lệnh đang mở ngay trên dashboard; một bot command-polling trên cùng tài khoản sẽ áp dụng tại broker. Cơ chế break-even/trailing của bot có thể dời stop sau đó.
 
 - **Bộ Nhớ Vị Thế**: Theo dõi MFE (Maximum Favorable Excursion) từng tick
 - **Bộ Lọc Phiên Á Linh Hoạt (Adaptive Asian Range)**: Ngưỡng phiên Á tương thích từng loại tài sản (`[200p, 8000p]` cho Vàng, `[12p, 100p]` cho Forex, `[15p, 200p]` cho JPY crosses, `[10000p, 400000p]` cho BTC, `[800p, 35000p]` cho ETH) cùng cơ chế chặn gọi AI dư thừa khi không có vị thế

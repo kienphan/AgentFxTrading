@@ -314,6 +314,7 @@
                                         </td>
                                         <td class="td-dim">{{ pos.entry_time }}</td>
                                         <td class="td-actions">
+                                            <button class="log-btn action-sltp-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-ctrader-id="{{ pos.ctrader_id or '' }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}" data-sl="{{ pos.sl_price if pos.sl_price is not none else '' }}" data-tp="{{ pos.tp_price if pos.tp_price is not none else '' }}"{% if not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - set it in cTrader"{% endif %} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>
                                             <button class="log-btn action-close-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-volume="{{ pos.volume }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}"{% if not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - close it in cTrader"{% endif %} style="background:rgba(229,57,53,0.15); color:var(--loss);">Close</button>
                                         </td>
                                     </tr>
@@ -707,6 +708,32 @@
                             </div>
                         </div>
                         <div id="bt-modal-body" class="bt-modal-body"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Set SL/TP on one open position: the bot applies it at the broker and reports back -->
+            <div id="sltp-modal" class="bt-modal-backdrop" hidden>
+                <div class="bt-modal" role="dialog" aria-modal="true" aria-labelledby="sltp-modal-title" style="max-width:460px;">
+                    <div class="bt-modal-header">
+                        <div id="sltp-modal-title" class="bt-modal-title">Set SL / TP</div>
+                        <button type="button" id="sltp-modal-close" class="bt-modal-close" title="Close (Esc)" aria-label="Close">&times;</button>
+                    </div>
+                    <div class="bt-modal-body">
+                        <p id="sltp-modal-context" class="td-dim" style="margin:0 0 12px; font-size:0.75rem;"></p>
+                        <label style="display:block; font-size:0.75rem; color:var(--text-muted); margin-bottom:4px;">Stop loss price</label>
+                        <input type="number" id="sltp-sl" class="log-input" step="any" min="0" inputmode="decimal" style="width:100%; margin-bottom:12px;">
+                        <label style="display:block; font-size:0.75rem; color:var(--text-muted); margin-bottom:4px;">Take profit price</label>
+                        <input type="number" id="sltp-tp" class="log-input" step="any" min="0" inputmode="decimal" style="width:100%; margin-bottom:10px;">
+                        <p class="td-dim" style="font-size:0.72rem; line-height:1.5; margin:0 0 12px;">
+                            Blank leaves that level unchanged. The closing bot checks the side against the live quote;
+                            its own break-even/trailing may move the stop again afterwards.
+                        </p>
+                        <div id="sltp-modal-msg" style="font-size:0.75rem; min-height:1.2em; margin-bottom:10px;"></div>
+                        <div style="display:flex; gap:8px; justify-content:flex-end;">
+                            <button type="button" id="sltp-cancel" class="log-btn">Cancel</button>
+                            <button type="button" id="sltp-apply" class="log-btn" style="background:var(--accent-soft); color:var(--accent-bright); border-color:var(--accent);">Apply</button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2248,7 +2275,7 @@
                         <td class="td-sltp">${sltpCellHtml(p, true)}</td>
                         <td class="td-pnl-live">${pnlCell}</td>
                         <td class="td-dim">${escapeHtml(p.entry_time)}</td>
-                        <td class="td-actions">${closeButtonHtml(p)}</td>
+                        <td class="td-actions">${levelsButtonHtml(p)}${closeButtonHtml(p)}</td>
                     </tr>`;
                 }).join('');
             }
@@ -2274,6 +2301,87 @@
             const title = noId ? ' title="No cTrader id recorded for this position - close it in cTrader"' : '';
             return `<button class="log-btn action-close-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-volume="${escapeHtml(p.volume)}" data-live="${p.account_type==='live'?'1':'0'}"${(noId||closing)?' disabled':''}${title} style="background:rgba(229,57,53,0.15); color:var(--loss);">${closing?'Closing…':'Close'}</button>`;
         }
+        function levelsButtonHtml(p) {
+            const noId = !p.ctrader_id;
+            const title = noId ? ' title="No cTrader id recorded for this position - set it in cTrader"' : '';
+            const sl = (p.sl_price === null || p.sl_price === undefined) ? '' : p.sl_price;
+            const tp = (p.tp_price === null || p.tp_price === undefined) ? '' : p.tp_price;
+            return `<button class="log-btn action-sltp-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-ctrader-id="${p.ctrader_id||''}" data-live="${p.account_type==='live'?'1':'0'}" data-sl="${escapeHtml(String(sl))}" data-tp="${escapeHtml(String(tp))}"${noId?' disabled':''}${title} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>`;
+        }
+
+        // --- Set SL/TP on one open position ---
+        // The position's bot (or another command-polling bot on the same account) applies the
+        // prices at the broker, reports back, and the server writes them onto the open row.
+        let levelsTarget = null;
+        function openLevelsModal(btn) {
+            const d = btn.dataset;
+            levelsTarget = d;
+            document.getElementById('sltp-modal-title').textContent =
+                `Set SL / TP — ${d.side} ${d.symbol} ${d.live === '1' ? '(LIVE)' : '(DEMO)'}`;
+            document.getElementById('sltp-modal-context').textContent =
+                `${d.bot} · position #${d.ctraderId || '?'}`;
+            document.getElementById('sltp-sl').value = d.sl || '';
+            document.getElementById('sltp-tp').value = d.tp || '';
+            const msg = document.getElementById('sltp-modal-msg');
+            msg.textContent = '';
+            msg.style.color = '';
+            document.getElementById('sltp-modal').hidden = false;
+            document.getElementById('sltp-sl').focus();
+        }
+        function closeLevelsModal() {
+            document.getElementById('sltp-modal').hidden = true;
+            levelsTarget = null;
+        }
+        async function applyLevels() {
+            if (!levelsTarget) return;
+            const slRaw = document.getElementById('sltp-sl').value.trim();
+            const tpRaw = document.getElementById('sltp-tp').value.trim();
+            const sl = slRaw === '' ? null : Number(slRaw);
+            const tp = tpRaw === '' ? null : Number(tpRaw);
+            const msg = document.getElementById('sltp-modal-msg');
+            msg.style.color = 'var(--loss)';
+            if (sl === null && tp === null) {
+                msg.textContent = 'Enter at least one price.';
+                return;
+            }
+            if ((sl !== null && !(Number.isFinite(sl) && sl > 0)) ||
+                (tp !== null && !(Number.isFinite(tp) && tp > 0))) {
+                msg.textContent = 'Both prices must be positive numbers.';
+                return;
+            }
+            const btn = document.getElementById('sltp-apply');
+            btn.disabled = true;
+            btn.textContent = 'Applying…';
+            msg.style.color = '';
+            msg.textContent = 'Queueing the change…';
+            try {
+                const res = await fetch(`/api/positions/${levelsTarget.id}/levels`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sl_price: sl, tp_price: tp }),
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) throw new Error(data.message || `HTTP ${res.status}`);
+                msg.textContent = `Queued via ${data.bot_id}; waiting for the bot…`;
+                const cmd = await waitForBotCommand(data.command_id);
+                if (cmd.status !== 'done') {
+                    const reason = COMMAND_FAILURE_TEXT[cmd.status]
+                        || (cmd.message ? `SL/TP failed: ${cmd.message}` : `SL/TP failed: ${cmd.status}`);
+                    throw new Error(reason);
+                }
+                closeLevelsModal();
+                refreshDashboardData();
+            } catch (err) {
+                msg.style.color = 'var(--loss)';
+                msg.textContent = String((err && err.message) || err);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Apply';
+            }
+        }
+        document.getElementById('sltp-modal-close').addEventListener('click', closeLevelsModal);
+        document.getElementById('sltp-cancel').addEventListener('click', closeLevelsModal);
+        document.getElementById('sltp-apply').addEventListener('click', applyLevels);
         async function waitForBotCommand(id, maxSeconds = 35) {
             for (let i = 0; i < maxSeconds; i++) {
                 await new Promise(r => setTimeout(r, 1000));
@@ -2313,6 +2421,8 @@
             }
         }
         document.getElementById('positions-table').addEventListener('click', e => {
+            const levelBtn = e.target.closest('.action-sltp-pos');
+            if (levelBtn && !levelBtn.disabled) { openLevelsModal(levelBtn); return; }
             const btn = e.target.closest('.action-close-pos');
             if (btn && !btn.disabled) closePosition(btn);
         });
@@ -4285,6 +4395,11 @@
 
         window.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+                const sltp = document.getElementById('sltp-modal');
+                if (sltp && !sltp.hidden) {
+                    closeLevelsModal();
+                    return;
+                }
                 const panel = document.querySelector('.tv-chart-view-panel.is-fullscreen');
                 if (panel) {
                     toggleTradingViewFullscreen();

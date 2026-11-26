@@ -247,6 +247,17 @@ def test_active_positions_rows_have_a_close_button():
     assert "did not pick up the command within 15 s" in html
 
 
+def test_active_positions_rows_have_an_sl_tp_button():
+    html = client.get("/demo/dashboard").text
+    assert "action-sltp-pos" in html
+    assert "fetch(`/api/positions/${levelsTarget.id}/levels`" in html
+    assert 'id="sltp-modal"' in html and 'id="sltp-sl"' in html and 'id="sltp-tp"' in html
+    assert "Blank leaves that level unchanged." in html
+    assert "action-sltp-pos" in html[html.index("function levelsButtonHtml"):]
+    # One delegated click handler serves close, SL/TP and rows redrawn by updateDashboard().
+    assert "e.target.closest('.action-sltp-pos')" in html
+
+
 def test_a_failed_close_re_enables_the_button_on_screen():
     """The table can be re-rendered while a close waits, drawing a new "Closing…" button:
     a failure must reset the button in the table now, not only the detached one clicked."""
