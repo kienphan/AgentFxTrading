@@ -170,6 +170,16 @@ namespace cAlgo.Robots
         private readonly Dictionary<TradeType, bool> _failsafeBlocked = new Dictionary<TradeType, bool>();
         private readonly Dictionary<TradeType, double> _groupPnl = new Dictionary<TradeType, double>();
         private readonly Dictionary<TradeType, int> _groupUnitsCount = new Dictionary<TradeType, int>();
+
+        // A group's closes arrive as a burst, and cTrader has already removed every position
+        // before the first callback runs: Units() is empty inside all of them, so "the group is
+        // over" cannot be read from Positions (it used to reset the group's P&L after the first
+        // unit and decide the failsafe on a partial total). The burst is closed out once it has
+        // been quiet for GroupSettleDelay; until then a breakout in that direction waits, so no
+        // entry can slip in before the failsafe verdict exists.
+        private static readonly TimeSpan GroupSettleDelay = TimeSpan.FromSeconds(3);
+        private readonly Dictionary<TradeType, int> _groupCloseGeneration = new Dictionary<TradeType, int>();
+        private readonly Dictionary<TradeType, bool> _groupFinalizePending = new Dictionary<TradeType, bool>();
         private Bars _macroBars;
         private int _macroEmaLastClosed = -1;
         private int _macroEmaPeriod = -1;
@@ -450,6 +460,10 @@ namespace cAlgo.Robots
             var units = Units();
             if (units.Length == 0)
             {
+                // A just-closed group has not set its failsafe verdict yet; taking the breakout
+                // on the previous flag would be the wrong decision for this signal.
+                if (GroupFinalizePending(TradeType.Buy) || GroupFinalizePending(TradeType.Sell)) return;
+
                 if (MaxAtrAllowed > 0 && _n > MaxAtrAllowed)
                 {
                     if (ShowLogs && _skipLoggedBarIndex != Bars.Count)
@@ -622,9 +636,10 @@ namespace cAlgo.Robots
         }
 
         /// <summary>
-        /// Positions.Closed does not say whether the group is over, so the failsafe is fed
-        /// per unit and only its total decides the next signal: the units of one entry share
-        /// the exit level, and a pyramid's later units ride a worse fill.
+        /// cTrader emits one callback per unit and has already removed the whole batch from
+        /// Positions by then, so each close only accumulates into the group's running total.
+        /// Finalization is deferred until the burst goes quiet (see GroupSettleDelay); a later
+        /// close in the same direction bumps the generation and pushes it out again.
         /// </summary>
         private void OnPositionClosed(PositionClosedEventArgs args)
         {
@@ -634,45 +649,83 @@ namespace cAlgo.Robots
             try
             {
                 double pnl = pos.NetProfit;
-                _unitN.Remove(pos.Id);
-                _groupPnl[pos.TradeType] = _groupPnl.TryGetValue(pos.TradeType, out double running)
-                    ? running + pnl
-                    : pnl;
-
                 TradeType side = pos.TradeType;
-                bool groupOver = Units().All(u => u.TradeType != side);
-                if (groupOver)
-                {
-                    bool isWin = _groupPnl[side] > 0;
-                    int maxUnitsReached = _groupUnitsCount.TryGetValue(side, out int uCount) ? uCount : 1;
+                _unitN.Remove(pos.Id);
+                _groupPnl[side] = _groupPnl.TryGetValue(side, out double running) ? running + pnl : pnl;
+                _groupCloseGeneration[side] = _groupCloseGeneration.TryGetValue(side, out int gen) ? gen + 1 : 1;
+                _groupFinalizePending[side] = true;
 
-                    _failsafeBlocked[side] = false;
-                    if (FailsafeMode == FailsafeModeType.Classic)
-                    {
-                        _skipNextBreakout[side] = isWin;
-                    }
-                    else if (FailsafeMode == FailsafeModeType.OnlyMajorWinners)
-                    {
-                        _skipNextBreakout[side] = isWin && (maxUnitsReached >= 3);
-                    }
-                    else
-                    {
-                        _skipNextBreakout[side] = false;
-                    }
-
-                    if (ShowLogs)
-                        Print($"[Snake] {side} group closed for ${_groupPnl[side]:F2} ({maxUnitsReached} units) — next {side} breakout " +
-                              $"{(_skipNextBreakout[side] ? "will be skipped (failsafe)" : "will be taken")}.");
-
-                    _groupPnl[side] = 0.0;
-                    _groupUnitsCount[side] = 0;
-                }
+                if (RunningMode == RunningMode.RealTime)
+                    ScheduleGroupFinalize(side, _groupCloseGeneration[side]);
+                else if (!Units().Any(u => u.TradeType == side))
+                    FinalizeGroup(side, _groupCloseGeneration[side]);
 
                 ReportPositionClosed(pos, pnl, DescribeClose(args.Reason));
             }
             catch (Exception ex)
             {
                 Print($"[Snake] OnPositionClosed error: {ex.Message}");
+            }
+        }
+
+        private bool GroupFinalizePending(TradeType side) =>
+            _groupFinalizePending.TryGetValue(side, out bool pending) && pending;
+
+        /// <summary>
+        /// Delay is wall-clock and only used live; a delayed finalize runs on the main thread
+        /// and is dropped when a newer close has already superseded this generation.
+        /// </summary>
+        private void ScheduleGroupFinalize(TradeType side, int generation)
+        {
+            Task.Run(async () =>
+            {
+                await Task.Delay(GroupSettleDelay);
+                BeginInvokeOnMainThread(() => FinalizeGroup(side, generation));
+            });
+        }
+
+        /// <summary>
+        /// The group's total — all units of one entry — decides the failsafe, never the last
+        /// unit's P&L. Units still open on that side mean a staggered stop took only part of
+        /// the group: the counters stay, the verdict waits for the rest.
+        /// </summary>
+        private void FinalizeGroup(TradeType side, int generation)
+        {
+            try
+            {
+                if (!_groupCloseGeneration.TryGetValue(side, out int current) || current != generation) return;
+                _groupFinalizePending[side] = false;
+
+                if (Units().Any(u => u.TradeType == side)) return;
+
+                double groupPnl = _groupPnl.TryGetValue(side, out double running) ? running : 0.0;
+                bool isWin = groupPnl > 0;
+                int maxUnitsReached = _groupUnitsCount.TryGetValue(side, out int uCount) ? uCount : 1;
+
+                _failsafeBlocked[side] = false;
+                if (FailsafeMode == FailsafeModeType.Classic)
+                {
+                    _skipNextBreakout[side] = isWin;
+                }
+                else if (FailsafeMode == FailsafeModeType.OnlyMajorWinners)
+                {
+                    _skipNextBreakout[side] = isWin && (maxUnitsReached >= 3);
+                }
+                else
+                {
+                    _skipNextBreakout[side] = false;
+                }
+
+                if (ShowLogs)
+                    Print($"[Snake] {side} group closed for ${groupPnl:F2} ({maxUnitsReached} units) — next {side} breakout " +
+                          $"{(_skipNextBreakout[side] ? "will be skipped (failsafe)" : "will be taken")}.");
+
+                _groupPnl[side] = 0.0;
+                _groupUnitsCount[side] = 0;
+            }
+            catch (Exception ex)
+            {
+                Print($"[Snake] FinalizeGroup error: {ex.Message}");
             }
         }
 
