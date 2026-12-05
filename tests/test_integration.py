@@ -78,6 +78,40 @@ def test_telemetry_tick():
     assert acc["last_balance"] == 10000.0
     assert acc["last_equity"] == 10250.0
 
+def test_telemetry_tick_broadcasts_equity(monkeypatch):
+    """Equity/balance ride the telemetry tick so the KPI card moves without a trade event.
+
+    A manual BTCUSD position on the weekend moves Account.Equity while no bot opens or closes
+    anything; waiting for the next summary broadcast left the card frozen.
+    """
+    captured = {}
+
+    async def fake_broadcast_tick(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(app.server, "broadcast_tick", fake_broadcast_tick)
+
+    reg = get_account_registry()
+    reg.upsert_configured_account("live-555001", "555001", "live", "Test Live")
+
+    res = client.post("/api/tick", json={
+        "bot_id": "cbot-live-hub",
+        "account_number": "555001",
+        "account_type": "live",
+        "symbol": "XAUUSD",
+        "bid": 4000.0,
+        "ask": 4000.3,
+        "equity": 12345.67,
+        "balance": 12000.0,
+    })
+    assert res.status_code == 200
+    assert captured["equity"] == 12345.67
+    assert captured["balance"] == 12000.0
+    assert captured["account_type"] == "live"
+    assert captured["scope_equity"]["live"] >= 12345.67
+    assert captured["scope_equity"]["all"] >= 12345.67
+
+
 def test_portfolio_reports():
     open_payload = {
         "bot_id": "cbot-xauusd-judas",

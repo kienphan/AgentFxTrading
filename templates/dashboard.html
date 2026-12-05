@@ -2144,6 +2144,24 @@
 
         function handleLiveTick(tick) {
             if (!tick || !tick.symbol) return;
+            // Account equity/balance ride on the tick: a manual position can move them with no
+            // trade event, and the KPI card must not wait for the next full summary broadcast.
+            if (tick.equity !== undefined && tick.equity !== null) {
+                let eq = null, bal = null;
+                if (tick.account_id && tick.account_id === selectedAccountId) {
+                    eq = tick.equity;
+                    bal = tick.balance;
+                } else if (tick.scope_equity && tick.scope_equity[selectedAccountId] !== undefined) {
+                    eq = tick.scope_equity[selectedAccountId];
+                    bal = tick.scope_balance ? tick.scope_balance[selectedAccountId] : null;
+                }
+                if (eq !== null && eq !== undefined) {
+                    const eC = document.getElementById('account-equity');
+                    if (eC) eC.textContent = formatMoney(eq);
+                    const bC = document.getElementById('account-balance');
+                    if (bC && bal !== null && bal !== undefined) bC.textContent = formatMoney(bal);
+                }
+            }
             if (typeof onLiveTickForTradingView === 'function') {
                 onLiveTickForTradingView(tick);
             }

@@ -2536,9 +2536,18 @@ async def handle_telemetry_tick(request: dict):
                             ctrader_id=item_id
                         )
                     if pos_bot == "manual":
+                        # A manual position can live on another symbol than the reporting
+                        # bot's chart (BTCUSD over the weekend). Use the item's own quote;
+                        # never stamp the chart symbol's price onto it.
+                        pos_bid = float(pos_item.get("bid") or 0.0)
+                        pos_ask = float(pos_item.get("ask") or 0.0)
+                        if pos_bid <= 0 and pos_ask <= 0 and pos_sym == symbol:
+                            pos_bid, pos_ask = bid, ask
+                        if pos_sym and (pos_bid > 0 or pos_ask > 0):
+                            portfolio_manager.update_market_price(pos_sym, pos_bid, pos_ask)
                         try:
                             await broadcast_tick(
-                                symbol=pos_sym, bid=bid, ask=ask, account_id=account_id,
+                                symbol=pos_sym, bid=pos_bid, ask=pos_ask, account_id=account_id,
                                 bot_id="manual", pnl=item_pnl, pips=item_pips, levels=item_levels,
                                 ctrader_id=item_id
                             )
@@ -2555,9 +2564,18 @@ async def handle_telemetry_tick(request: dict):
             portfolio_manager.update_position_metrics(bot_id, pnl, pips or 0.0, account_id=account_id,
                                                       levels=levels)
 
+        # Equity is account-level, so it covers manual positions on symbols no bot charts
+        # (BTCUSD over the weekend). Send it with the tick instead of waiting for the next
+        # summary broadcast, and carry the scope totals the account selector can display.
+        scope_totals = registry.get_equity_totals()
         try:
             await broadcast_tick(symbol=symbol, bid=bid, ask=ask, account_id=account_id,
-                                 bot_id=bot_id, pnl=pnl, pips=pips, levels=levels)
+                                 bot_id=bot_id, pnl=pnl, pips=pips, levels=levels,
+                                 balance=balance if balance > 0 else None,
+                                 equity=equity if equity > 0 else None,
+                                 account_type=account_type,
+                                 scope_balance={k: v["balance"] for k, v in scope_totals.items()},
+                                 scope_equity={k: v["equity"] for k, v in scope_totals.items()})
         except Exception:
             pass
             

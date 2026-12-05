@@ -558,6 +558,13 @@ namespace cAlgo.Robots
                 Positions.Opened += OnPositionOpened;
                 StartCommandPoll();
 
+                // Account equity must keep reporting when the chart has no ticks: a manual
+                // crypto position moves Account.Equity while the FX session is closed, and the
+                // dashboard's equity KPI reads it from this telemetry stream. Timer fires
+                // independently of market data (same pattern as SnakeBot's heartbeat).
+                if (RunningMode == RunningMode.RealTime)
+                    Timer.Start(TimeSpan.FromSeconds(10));
+
                 // Sync manual positions already open on the account at startup
                 SyncManualPositionsOnStart();
 
@@ -621,6 +628,12 @@ namespace cAlgo.Robots
             {
                 if (ShowLogs) Print($"[OnTick Error] {ex.Message}");
             }
+        }
+
+        protected override void OnTimer()
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+            SendLiveTickTelemetry(force: true);
         }
 
         protected override void OnBarClosed()
@@ -2954,28 +2967,37 @@ namespace cAlgo.Robots
                         label = p.Label
                     });
                 }
+                // Manual positions are account-wide, not chart-wide: include every symbol so a
+                // BTCUSD trade keeps reporting its quote and P&L while the FX chart is closed.
                 foreach (var p in Positions)
                 {
-                    if ((string.IsNullOrEmpty(p.Label) || p.Label == "manual") && p.SymbolName == SymbolName)
+                    if (!string.IsNullOrEmpty(p.Label) && p.Label != "manual") continue;
+                    var manualSymbol = Symbols.GetSymbol(p.SymbolName);
+                    double manualBid = manualSymbol != null ? manualSymbol.Bid : 0.0;
+                    double manualAsk = manualSymbol != null ? manualSymbol.Ask : 0.0;
+                    double manualLotSize = manualSymbol != null && manualSymbol.LotSize > 0
+                        ? manualSymbol.LotSize
+                        : (Symbol.LotSize > 0 ? Symbol.LotSize : 100.0);
+                    bool sameChartSymbol = p.SymbolName == SymbolName;
+                    posList.Add(new
                     {
-                        posList.Add(new
-                        {
-                            id = p.Id,
-                            bot_id = "manual",
-                            symbol = p.SymbolName,
-                            side = p.TradeType.ToString(),
-                            volume = Symbol.LotSize > 0 ? p.VolumeInUnits / Symbol.LotSize : p.VolumeInUnits / 100.0,
-                            entry_price = p.EntryPrice,
-                            current_price = p.TradeType == TradeType.Buy ? Symbol.Bid : Symbol.Ask,
-                            net_profit = p.NetProfit,
-                            pips = p.Pips,
-                            sl_price = p.StopLoss,
-                            tp_price = p.TakeProfit,
-                            sl_pnl = p.StopLoss.HasValue ? (double?)Math.Round(CalculateEstimatedNetProfitAtSL(p, p.StopLoss.Value), 2) : null,
-                            tp_pnl = p.TakeProfit.HasValue ? (double?)Math.Round(CalculateEstimatedNetProfitAtSL(p, p.TakeProfit.Value), 2) : null,
-                            label = "manual"
-                        });
-                    }
+                        id = p.Id,
+                        bot_id = "manual",
+                        symbol = p.SymbolName,
+                        side = p.TradeType.ToString(),
+                        volume = p.VolumeInUnits / manualLotSize,
+                        entry_price = p.EntryPrice,
+                        current_price = p.TradeType == TradeType.Buy ? manualBid : manualAsk,
+                        bid = manualBid,
+                        ask = manualAsk,
+                        net_profit = p.NetProfit,
+                        pips = p.Pips,
+                        sl_price = p.StopLoss,
+                        tp_price = p.TakeProfit,
+                        sl_pnl = sameChartSymbol && p.StopLoss.HasValue ? (double?)Math.Round(CalculateEstimatedNetProfitAtSL(p, p.StopLoss.Value), 2) : null,
+                        tp_pnl = sameChartSymbol && p.TakeProfit.HasValue ? (double?)Math.Round(CalculateEstimatedNetProfitAtSL(p, p.TakeProfit.Value), 2) : null,
+                        label = "manual"
+                    });
                 }
 
                 var telemetry = new

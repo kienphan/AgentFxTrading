@@ -154,7 +154,32 @@ class AccountRegistry:
                 
             conn.commit()
             return account_id
-            
+
+    def get_equity_totals(self) -> Dict[str, Dict[str, float]]:
+        """Balance/equity per dashboard scope ('live', 'demo', 'all').
+
+        One grouped read. A tick broadcast carries these so a KPI card tracking an account
+        scope moves on the same message as the price instead of waiting for the next full
+        summary rebuild.
+        """
+        totals = {scope: {"balance": 0.0, "equity": 0.0} for scope in ("live", "demo", "all")}
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT account_type, SUM(last_balance), SUM(last_equity)
+                FROM accounts
+                WHERE is_configured = 1 AND last_balance > 0
+                GROUP BY account_type
+            """)
+            for acc_type, balance, equity in cursor.fetchall():
+                if acc_type not in ("live", "demo"):
+                    continue
+                totals[acc_type]["balance"] += balance or 0.0
+                totals[acc_type]["equity"] += equity or 0.0
+                totals["all"]["balance"] += balance or 0.0
+                totals["all"]["equity"] += equity or 0.0
+        return totals
+
     def list_accounts(self, include_unconfigured: bool = False) -> List[Dict]:
         with self._get_connection() as conn:
             cursor = conn.cursor()

@@ -1099,12 +1099,17 @@ async def broadcast_update(account_id: Optional[str] = None):
 async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Optional[str] = None,
                          bot_id: Optional[str] = None, pnl: Optional[float] = None,
                          pips: Optional[float] = None, levels: Optional[Dict] = None,
-                         ctrader_id: Optional[int] = None):
+                         ctrader_id: Optional[int] = None, balance: Optional[float] = None,
+                         equity: Optional[float] = None, account_type: Optional[str] = None,
+                         scope_balance: Optional[Dict[str, float]] = None,
+                         scope_equity: Optional[Dict[str, float]] = None):
     """Broadcast a live tick price update.
 
     When a bot has a position open it also reports its own P&L sample (broker net profit and
     pips), which rides along here so the dashboard can refresh prices *and* P&L from a single
-    small message - no positions payload rebuild, no DB access.
+    small message - no positions payload rebuild, no DB access. Account equity/balance ride
+    along too: a manual position (e.g. BTCUSD on the weekend) moves Account.Equity without any
+    bot trade event, and the KPI card would otherwise stay frozen until the next summary.
     """
     await manager.broadcast({
         "type": "tick",
@@ -1112,12 +1117,18 @@ async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Option
         "bid": bid,
         "ask": ask,
         "account_id": account_id,
+        "account_type": account_type,
         "bot_id": bot_id,
         "pnl": pnl,
         "pips": pips,
         # SL/TP prices and P&L at each (tick_levels); None when this bot sends no levels
         "levels": levels,
         "ctrader_id": ctrader_id,
+        "balance": balance,
+        "equity": equity,
+        # Scope totals ('live'/'demo'/'all') from the accounts table, for the selected view
+        "scope_balance": scope_balance,
+        "scope_equity": scope_equity,
         "timestamp": datetime.now().isoformat()
     })
 
