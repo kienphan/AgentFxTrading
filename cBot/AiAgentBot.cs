@@ -1663,8 +1663,16 @@ namespace cAlgo.Robots
             {
                 foreach (var pos in botPositions)
                 {
-                    CloseWithReason(pos, "Session End (EOD flatten)");
-                    if (ShowLogs) Print($"[EOD Force-Flatten] Pos#{pos.Id} closed outside trading session (phase={session.phase}, UTC={Server.TimeInUtc:HH:mm:ss})");
+                    var result = CloseWithReason(pos, "Session End (EOD flatten)");
+                    if (result == null || !result.IsSuccessful)
+                    {
+                        Print($"[EOD Force-Flatten] Could not close Pos#{pos.Id}: " +
+                              $"{(result != null ? result.Error.ToString() : "no result")}; will retry");
+                    }
+                    else if (ShowLogs)
+                    {
+                        Print($"[EOD Force-Flatten] Pos#{pos.Id} closed outside trading session (phase={session.phase}, UTC={Server.TimeInUtc:HH:mm:ss})");
+                    }
                 }
             }
         }

@@ -262,6 +262,8 @@ namespace cAlgo.Robots
         // ---- Session -------------------------------------------------------------------------
         private DateTime _sessionDate = DateTime.MinValue;
         private bool _eodFlattened;
+        private DateTime _lastFlattenAttemptUtc = DateTime.MinValue;
+        private int _flattenAttempts;
         private int _tradesFired;
         private bool _blockedAfterStop;
 
@@ -454,6 +456,8 @@ namespace cAlgo.Robots
             _tradesFired = 0;
             _blockedAfterStop = false;
             _eodFlattened = false;
+            _lastFlattenAttemptUtc = DateTime.MinValue;
+            _flattenAttempts = 0;
             _brokenHighAt = null;
             _brokenLowAt = null;
             _whipsawLongLogged = false;
@@ -1000,13 +1004,29 @@ namespace cAlgo.Robots
             try
             {
                 var now = Server.Time;
-                if (!HasFreshQuote(now)) return;
 
+                // The EOD flatten must not depend on a fresh quote: a stale feed near the session
+                // end is exactly when the close has to be sent, and a transient broker error must
+                // be retried instead of leaving the position open.
                 if (_sessionDate != DateTime.MinValue && !_eodFlattened && now >= EodFlattenUtc(now))
                 {
-                    _eodFlattened = true;
-                    FlattenAll("End of session");
+                    if (now >= _lastFlattenAttemptUtc.AddSeconds(10))
+                    {
+                        _lastFlattenAttemptUtc = now;
+                        _flattenAttempts++;
+                        if (FlattenAll("End of session"))
+                        {
+                            _eodFlattened = true;
+                            if (ShowLogs) Print($"[RE2] EOD flatten complete after {_flattenAttempts} attempt(s)");
+                        }
+                        else if (_flattenAttempts == 1 || _flattenAttempts % 10 == 0)
+                        {
+                            Print($"[RE2] EOD flatten retry {_flattenAttempts}: {MyPositions().Length} position(s) still open");
+                        }
+                    }
                 }
+
+                if (!HasFreshQuote(now)) return;
 
                 ManageBreakeven();
                 ManageTrailingStop();
@@ -1017,15 +1037,20 @@ namespace cAlgo.Robots
             }
         }
 
-        private void FlattenAll(string reason)
+        private bool FlattenAll(string reason)
         {
+            bool allClosed = true;
             foreach (var position in MyPositions())
             {
                 var result = CloseWithReason(position, reason);
                 if (result == null || !result.IsSuccessful)
+                {
+                    allClosed = false;
                     Print($"[RE2] Could not flatten #{position.Id}: " +
                           $"{(result != null ? result.Error.ToString() : "no result")}");
+                }
             }
+            return allClosed;
         }
 
         private TradeResult CloseWithReason(Position position, string reason)
