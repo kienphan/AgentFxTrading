@@ -3347,7 +3347,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity,
+                    account_equity = DashboardEquity(),
                     account_margin = Account.Margin
                 };
 
@@ -3605,7 +3605,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -3650,7 +3650,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -4199,6 +4199,17 @@ Reply strictly with JSON object.";
             }
         }
 
+        /// <summary>Equity as the platform UI shows it: balance plus every open position's net
+        /// P&amp;L. Account.Equity intermittently omitted positions on this server (the account
+        /// aggregate lagged by their whole P&amp;L over the weekend) while Position.NetProfit was
+        /// correct, so the dashboard is fed from the positions themselves.</summary>
+        private double DashboardEquity()
+        {
+            double net = 0.0;
+            foreach (var p in Positions) net += p.NetProfit;
+            return Account.Balance + net;
+        }
+
         private void SendLiveTickTelemetry(bool force = false)
         {
             if (RunningMode != RunningMode.RealTime) return;
@@ -4231,7 +4242,7 @@ Reply strictly with JSON object.";
                     symbol = SymbolName,
                     bid = Symbol.Bid,
                     ask = Symbol.Ask,
-                    equity = Account.Equity,
+                    equity = DashboardEquity(),
                     balance = Account.Balance,
                     positions = posList
                 };

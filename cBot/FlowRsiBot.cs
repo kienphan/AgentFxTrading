@@ -1372,7 +1372,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "Live" : "Demo",
                     account_label = AccountLabel,
                     account_balance = Math.Round(Account.Balance, 2),
-                    account_equity = Math.Round(Account.Equity, 2),
+                    account_equity = Math.Round(DashboardEquity(), 2),
                     account_margin = Math.Round(Account.Margin, 2),
                     fast_rsi = Math.Round(fastRsiCurr, 2),
                     slow_rsi = Math.Round(slowRsiCurr, 2),
@@ -2937,6 +2937,17 @@ namespace cAlgo.Robots
             return true;
         }
 
+        /// <summary>Equity as the platform UI shows it: balance plus every open position's net
+        /// P&amp;L. Account.Equity intermittently omitted positions on this server (the account
+        /// aggregate lagged by their whole P&amp;L over the weekend) while Position.NetProfit was
+        /// correct, so the dashboard is fed from the positions themselves.</summary>
+        private double DashboardEquity()
+        {
+            double net = 0.0;
+            foreach (var p in Positions) net += p.NetProfit;
+            return Account.Balance + net;
+        }
+
         private void SendLiveTickTelemetry(bool force = false)
         {
             if (RunningMode != RunningMode.RealTime) return;
@@ -3007,7 +3018,7 @@ namespace cAlgo.Robots
                     symbol = SymbolName,
                     bid = Symbol.Bid,
                     ask = Symbol.Ask,
-                    equity = Account.Equity,
+                    equity = DashboardEquity(),
                     balance = Account.Balance,
                     positions = posList,
                     last_bar = _lastBarHandled == DateTime.MinValue ? null : _lastBarHandled.ToString("yyyy-MM-ddTHH:mm:ss")
@@ -3212,7 +3223,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -3269,7 +3280,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -3309,7 +3320,7 @@ namespace cAlgo.Robots
                 string accType = Account.IsLive ? "live" : "demo";
                 string accLabel = Account.BrokerName;
                 double accBalance = Account.Balance;
-                double accEquity = Account.Equity;
+                double accEquity = DashboardEquity();
 
                 var indObj = new
                 {
@@ -3518,7 +3529,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -3573,7 +3584,7 @@ namespace cAlgo.Robots
                 string accType = Account.IsLive ? "live" : "demo";
                 string accLabel = Account.BrokerName;
                 double accBalance = Account.Balance;
-                double accEquity = Account.Equity;
+                double accEquity = DashboardEquity();
 
                 var report = new
                 {

@@ -1357,7 +1357,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = AccountLabel,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 string json = JsonSerializer.Serialize(report);
@@ -1400,7 +1400,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = AccountLabel,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
                 string json = JsonSerializer.Serialize(report);
                 string url = ReportUrl();
@@ -1453,7 +1453,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = AccountLabel,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 string json = JsonSerializer.Serialize(report);
@@ -1500,7 +1500,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = AccountLabel,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 string json = JsonSerializer.Serialize(report);
@@ -1540,7 +1540,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = AccountLabel,
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 string json = JsonSerializer.Serialize(report);
@@ -1611,6 +1611,17 @@ namespace cAlgo.Robots
             return "http://127.0.0.1:8000/api/tick";
         }
 
+        /// <summary>Equity as the platform UI shows it: balance plus every open position's net
+        /// P&amp;L. Account.Equity intermittently omitted positions on this server (the account
+        /// aggregate lagged by their whole P&amp;L over the weekend) while Position.NetProfit was
+        /// correct, so the dashboard is fed from the positions themselves.</summary>
+        private double DashboardEquity()
+        {
+            double net = 0.0;
+            foreach (var p in Positions) net += p.NetProfit;
+            return Account.Balance + net;
+        }
+
         private void SendLiveTickTelemetry(bool force = false)
         {
             if (RunningMode != RunningMode.RealTime) return;
@@ -1665,7 +1676,7 @@ namespace cAlgo.Robots
                     symbol = SymbolName,
                     bid = Symbol.Bid,
                     ask = Symbol.Ask,
-                    equity = Account.Equity,
+                    equity = DashboardEquity(),
                     balance = Account.Balance,
                     pnl = firstPos != null ? (double?)Math.Round(firstPos.NetProfit, 2) : null,
                     pips = firstPos != null ? (double?)Math.Round(firstPos.Pips, 1) : null,

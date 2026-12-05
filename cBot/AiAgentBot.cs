@@ -446,6 +446,17 @@ namespace cAlgo.Robots
         private const double PostTpGateMinExitAtr = 0.5;
         #endregion
 
+        /// <summary>Equity as the platform UI shows it: balance plus every open position's net
+        /// P&amp;L. Account.Equity intermittently omitted positions on this server (the account
+        /// aggregate lagged by their whole P&amp;L over the weekend) while Position.NetProfit was
+        /// correct, so the dashboard is fed from the positions themselves.</summary>
+        private double DashboardEquity()
+        {
+            double net = 0.0;
+            foreach (var p in Positions) net += p.NetProfit;
+            return Account.Balance + net;
+        }
+
         private object GetAccountPayload()
         {
 
@@ -455,7 +466,7 @@ namespace cAlgo.Robots
                 account_type = Account.IsLive ? "live" : "demo",
                 account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                 account_balance = Account.Balance,
-                account_equity = Account.Equity
+                account_equity = DashboardEquity()
             };
         }
 
@@ -609,7 +620,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity,
+                    account_equity = DashboardEquity(),
                     account_margin = Account.Margin,
                     bars = new List<BarData>
                     {
@@ -1989,7 +2000,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -2034,7 +2045,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -2085,7 +2096,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
@@ -2154,7 +2165,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
                     account_balance = Account.Balance,
-                    account_equity = Account.Equity
+                    account_equity = DashboardEquity()
                 };
 
                 var json = JsonSerializer.Serialize(report);
