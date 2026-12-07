@@ -588,6 +588,18 @@ class PortfolioManager:
         finally:
             conn.close()
 
+    def get_open_manual_ctrader_ids(self, account_id: str) -> Set[int]:
+        """Broker ids of still-open 'manual' rows on one account (reconciliation source)."""
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT ctrader_id FROM positions "
+                "WHERE bot_id = 'manual' AND status = 'open' AND account_id = ? "
+                "AND ctrader_id IS NOT NULL", (account_id,)).fetchall()
+            return {int(row[0]) for row in rows if row[0] is not None}
+        finally:
+            conn.close()
+
     def update_position_levels(self, row_id: int, sl_price: Optional[float] = None,
                                tp_price: Optional[float] = None) -> bool:
         """Store a dashboard-applied SL/TP on the open row.

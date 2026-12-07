@@ -3021,6 +3021,11 @@ namespace cAlgo.Robots
                     equity = DashboardEquity(),
                     balance = Account.Balance,
                     positions = posList,
+                    // The manual loop above walks every account position, not only this chart's
+                    // symbol: the list is the account's complete manual-position snapshot. The
+                    // server closes a tracked manual row that is absent from it (closed while
+                    // this bot was down, so Positions.Closed never fired).
+                    manual_positions_complete = true,
                     last_bar = _lastBarHandled == DateTime.MinValue ? null : _lastBarHandled.ToString("yyyy-MM-ddTHH:mm:ss")
                 };
 

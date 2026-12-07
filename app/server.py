@@ -19,7 +19,7 @@ import asyncio
 import logging.handlers
 import threading
 import time
-from typing import Optional, List, Dict, Any, Union, Tuple
+from typing import Optional, List, Dict, Any, Set, Union, Tuple
 
 _LOG_FORMAT = "%(asctime)s [%(levelname)-7s] %(name)s: %(message)s"
 
@@ -690,10 +690,14 @@ def is_judas_sweep_bot(snapshot: MarketSnapshot) -> bool:
     bot_name = (snapshot.bot_id or "").lower()
     return "judas" in bot_name or "asian" in bot_name or "sweep" in bot_name
 
+def _is_flowrsi_bot_name(bot_id: Optional[str]) -> bool:
+    """A bot id that names a FlowRSI / Nested RSI SMC instance."""
+    bot_name = (bot_id or "").lower()
+    return "flowrsi" in bot_name or "flow_rsi" in bot_name or "nestedrsi" in bot_name
+
 def is_flow_rsi_bot(snapshot: MarketSnapshot) -> bool:
     """Detect whether snapshot belongs to a FlowRSI / Nested RSI SMC bot."""
-    bot_name = (snapshot.bot_id or "").lower()
-    if "flowrsi" in bot_name or "flow_rsi" in bot_name or "nestedrsi" in bot_name:
+    if _is_flowrsi_bot_name(snapshot.bot_id):
         return True
     if snapshot.fast_rsi is not None and snapshot.slow_rsi is not None:
         return True
@@ -2475,6 +2479,94 @@ async def trade_decision(snapshot: MarketSnapshot):
             pass
         return fallback
 
+# FlowRsiBot includes every manual position on the account in its telemetry `positions`
+# list. A tracked manual row absent from that list was closed at the broker while the bot
+# was down: Positions.Closed fires inside the bot, so a restart cannot replay it and the
+# dashboard would otherwise keep the row in Active Positions forever. Reconcile from the
+# broker's own deal history instead of guessing an exit price or P&L.
+_MANUAL_RECONCILE_RETRY_S = 300.0
+_manual_reconcile_inflight = False
+_manual_reconcile_last_attempt = 0.0
+_manual_reconcile_tasks: Set[asyncio.Task] = set()
+
+
+def _manual_snapshot_is_complete(bot_id: str, request: dict) -> bool:
+    """Whether this telemetry payload lists every manual position on the account."""
+    if request.get("manual_positions_complete") is True:
+        return True
+    return _is_flowrsi_bot_name(bot_id)
+
+
+def _reported_manual_ctrader_ids(positions: Any) -> Set[int]:
+    """Broker ids of the `bot_id: manual` entries in a telemetry positions list."""
+    ids: Set[int] = set()
+    if not isinstance(positions, list):
+        return ids
+    for item in positions:
+        if not isinstance(item, dict) or item.get("bot_id") != "manual":
+            continue
+        try:
+            ids.add(int(item["id"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return ids
+
+
+def _reconcile_missing_manual_positions(account_id: str, positions: Any) -> Set[int]:
+    """Schedule history reconciliation when an open manual row is gone from the broker."""
+    global _manual_reconcile_inflight, _manual_reconcile_last_attempt
+
+    missing = portfolio_manager.get_open_manual_ctrader_ids(account_id) - _reported_manual_ctrader_ids(positions)
+    if not missing or _manual_reconcile_inflight:
+        return missing
+    now = time.monotonic()
+    if now - _manual_reconcile_last_attempt < _MANUAL_RECONCILE_RETRY_S:
+        return missing
+    _manual_reconcile_last_attempt = now
+    _manual_reconcile_inflight = True
+    task = asyncio.create_task(_run_manual_position_reconciliation(account_id, missing))
+    _manual_reconcile_tasks.add(task)
+    task.add_done_callback(_manual_reconcile_tasks.discard)
+    return missing
+
+
+async def _run_manual_position_reconciliation(account_id: str, missing_ids: Set[int]) -> None:
+    """Close stale manual rows from cTrader history, then push the corrected dashboard."""
+    global _manual_reconcile_inflight
+    try:
+        logger.warning(
+            f"[MANUAL] Open row(s) {', '.join(f'#{i}' for i in sorted(missing_ids))} absent from "
+            f"the broker snapshot on {account_id}; reconciling from cTrader history"
+        )
+        from scripts.sync_manual_trades import run_probe_and_collect_trades, sync_trades_to_db
+
+        trades = await asyncio.to_thread(run_probe_and_collect_trades)
+        closes = []
+        for trade in trades:
+            try:
+                pid = int(trade.get("pid"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if pid in missing_ids:
+                closes.append(trade)
+        if closes:
+            await asyncio.to_thread(sync_trades_to_db, closes)
+            await broadcast_update(account_id=account_id)
+            logger.info(
+                f"[MANUAL] Reconciled {len(closes)} closed position(s) from cTrader history "
+                f"on {account_id}"
+            )
+        else:
+            logger.warning(
+                f"[MANUAL] cTrader history has no closing deal for "
+                f"{', '.join(f'#{i}' for i in sorted(missing_ids))} on {account_id}; row left for a retry"
+            )
+    except Exception as e:
+        logger.error(f"[MANUAL] cTrader reconciliation failed for {account_id}: {e}")
+    finally:
+        _manual_reconcile_inflight = False
+
+
 @app.post("/api/tick")
 @app.post("/api/telemetry_tick")
 async def handle_telemetry_tick(request: dict):
@@ -2560,6 +2652,10 @@ async def handle_telemetry_tick(request: dict):
             except (TypeError, ValueError):
                 pnl = pips = None
             levels = tick_levels(first)
+        # An empty list still counts: a FlowRSI bot that is flat sends `positions: []`, and
+        # that is exactly the snapshot which proves a tracked manual row is gone.
+        if isinstance(positions, list) and _manual_snapshot_is_complete(bot_id, request):
+            _reconcile_missing_manual_positions(account_id, positions)
         if pnl is not None:
             portfolio_manager.update_position_metrics(bot_id, pnl, pips or 0.0, account_id=account_id,
                                                       levels=levels)
