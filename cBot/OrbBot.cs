@@ -285,6 +285,16 @@ namespace cAlgo.Robots
         private readonly Dictionary<int, string> _closeReasons = new Dictionary<int, string>();
         private readonly HashSet<int> _breakevenApplied = new HashSet<int>();
 
+        // A transient broker rejection must not cost the session's single entry: the next qualifying
+        // bar close can be hours away (or never come). TechnicalError is retried on the tick feed,
+        // never blocking the cBot thread, and never more than these attempts.
+        private static readonly int[] OrderRetryDelaysSeconds = { 2, 4 };
+        private const double MaxOrderRetryLatenessSeconds = 30;
+        private bool _orderRetryPending;
+        private TradeType _orderRetrySide;
+        private int _orderRetryAttempt;
+        private DateTime _orderRetryDueUtc;
+
         private DateTime _lastTickAt = DateTime.MinValue;
         private DateTime _lastTickTelemetryTime = DateTime.MinValue;
         private DateTime _lastBarHandled = DateTime.MinValue;
@@ -321,6 +331,7 @@ namespace cAlgo.Robots
         protected override void OnTick()
         {
             _lastTickAt = Server.Time;
+            TryRetryOrder();
             TryFinalizeOrFromTick();
             Evaluate();
             SendLiveTickTelemetry();
@@ -430,6 +441,8 @@ namespace cAlgo.Robots
             _sessionInvalidated = false;
             _tradesFired = 0;
             _blockedAfterStop = false;
+            _orderRetryPending = false;
+            _orderRetryAttempt = 0;
             _eodFlattened = false;
             _lastFlattenAttemptUtc = DateTime.MinValue;
             _flattenAttempts = 0;
@@ -829,6 +842,8 @@ namespace cAlgo.Robots
             var result = ExecuteMarketOrder(side, SymbolName, volume, BotId, slPips, tpPips, comment);
             if (result != null && result.IsSuccessful && result.Position != null)
             {
+                _orderRetryPending = false;
+                _orderRetryAttempt = 0;
                 _tradesFired++;
                 _initialSlPips[result.Position.Id] = slPips;
                 Print($"[ORB] Opened #{result.Position.Id} {side} {volume / Symbol.LotSize:F2} lots " +
@@ -846,7 +861,79 @@ namespace cAlgo.Robots
             else
             {
                 Print($"[ORB] {side} order failed: {(result != null ? result.Error.ToString() : "no result")}");
+                ScheduleOrderRetry(side, result);
             }
+        }
+
+        /// <summary>Retries a TechnicalError a couple of seconds later instead of waiting for the
+        /// next qualifying bar close. A lost answer cannot double-book a real position: the retry
+        /// is dropped as soon as any position for this bot/symbol exists.</summary>
+        private void ScheduleOrderRetry(TradeType side, TradeResult result)
+        {
+            if (result == null || result.Error != ErrorCode.TechnicalError)
+            {
+                _orderRetryPending = false;
+                _orderRetryAttempt = 0;
+                return;
+            }
+
+            if (_orderRetryAttempt >= OrderRetryDelaysSeconds.Length)
+            {
+                _orderRetryPending = false;
+                _orderRetryAttempt = 0;
+                Print($"[ORB] {side} order failed: TechnicalError after {OrderRetryDelaysSeconds.Length + 1} attempts");
+                return;
+            }
+
+            int delaySeconds = OrderRetryDelaysSeconds[_orderRetryAttempt];
+            _orderRetryAttempt++;
+            _orderRetryPending = true;
+            _orderRetrySide = side;
+            _orderRetryDueUtc = Server.Time.AddSeconds(delaySeconds);
+            Print($"[ORB] {side} order failed: TechnicalError; retry {_orderRetryAttempt}/{OrderRetryDelaysSeconds.Length} in {delaySeconds}s");
+        }
+
+        private void TryRetryOrder()
+        {
+            if (!_orderRetryPending || Server.Time < _orderRetryDueUtc) return;
+            if ((Server.Time - _orderRetryDueUtc).TotalSeconds > MaxOrderRetryLatenessSeconds)
+            {
+                // A feed outage must not replay a minutes- or hours-old breakout at today's price.
+                DropOrderRetry("quote feed returned too late");
+                return;
+            }
+
+            if (_isStopped || !EnableTrading || _sessionInvalidated || _eodFlattened)
+            {
+                DropOrderRetry("session no longer takes entries");
+                return;
+            }
+            if (_tradesFired >= MaxTradesPerSession)
+            {
+                DropOrderRetry("trade already fired");
+                return;
+            }
+            if (Positions.FindAll(BotId, SymbolName).Length > 0)
+            {
+                // The broker may have executed the order whose answer was lost. Reporting it from
+                // here would need the report payload the open path already has, so leave it.
+                DropOrderRetry("position already open");
+                return;
+            }
+            if (!HasFreshQuote(Server.Time)) return;   // wait for the feed, keep the retry pending
+
+            TradeType side = _orderRetrySide;
+            _orderRetryPending = false;
+            Print($"[ORB] Retrying {side} order after TechnicalError (retry {_orderRetryAttempt}/{OrderRetryDelaysSeconds.Length})");
+            TryOpen(side, 0);
+        }
+
+        private void DropOrderRetry(string reason)
+        {
+            if (!_orderRetryPending) return;
+            _orderRetryPending = false;
+            _orderRetryAttempt = 0;
+            Print($"[ORB] {_orderRetrySide} retry dropped: {reason}");
         }
 
         /// <summary>
