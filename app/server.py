@@ -736,6 +736,7 @@ def build_system_prompt(snapshot: MarketSnapshot) -> str:
     """
     sym_up = snapshot.symbol.upper()
     is_gold = "XAU" in sym_up or "GOLD" in sym_up
+    is_silver = "XAG" in sym_up or "SILVER" in sym_up
     is_crypto = any(cr in sym_up for cr in ["BTC", "ETH", "SOL", "XRP", "CRYPTO"])
     is_index = any(idx in sym_up for idx in ["US30", "USTEC", "DE40", "NAS100", "DJ30", "GER40", "UK100", "GB100", "JP225", "NIKKEI", "JPN225", "HK50", "HSI", "US500", "SPX500"])
 
@@ -743,6 +744,8 @@ def build_system_prompt(snapshot: MarketSnapshot) -> str:
         asset_type = "Cryptocurrency (High Volatility Momentum)"
     elif is_gold:
         asset_type = "Gold (Commodity/Metals)"
+    elif is_silver:
+        asset_type = "Silver (Commodity/Metals)"
     elif is_index:
         asset_type = "Stock Index (High Beta Momentum)"
     else:
