@@ -2328,3 +2328,219 @@ body.sidebar-collapsed .tv-chart-view-panel.is-fullscreen {
     }
 }
 
+/* ── Mobile Card Layout for Active Positions & Recent Trades (No Horizontal Scroll) ── */
+@media (max-width: 900px) {
+    .recent-trades-panel .panel-header {
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+    .recent-trades-panel .panel-header > div {
+        flex-wrap: wrap;
+        gap: 6px !important;
+        width: 100%;
+        justify-content: space-between;
+    }
+    .active-positions-panel .table-wrap,
+    .recent-trades-panel .table-wrap {
+        overflow-x: visible;
+    }
+    .active-positions-panel .data-table,
+    .recent-trades-panel .data-table {
+        display: block;
+        width: 100%;
+    }
+    .active-positions-panel .data-table thead,
+    .recent-trades-panel .data-table thead {
+        display: none;
+    }
+    .active-positions-panel .data-table tbody,
+    .recent-trades-panel .data-table tbody {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 10px;
+    }
+    .active-positions-panel .data-table tbody tr,
+    .recent-trades-panel .data-table tbody tr {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 10px;
+        padding: 12px;
+        background: var(--bg-elevated);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+    }
+    .active-positions-panel .data-table tbody tr:hover,
+    .recent-trades-panel .data-table tbody tr:hover {
+        background: var(--bg-elevated);
+    }
+    .active-positions-panel .data-table td,
+    .recent-trades-panel .data-table td {
+        padding: 0;
+        border-bottom: none;
+        white-space: normal;
+        min-width: 0;
+    }
+    .active-positions-panel .data-table td.empty-state,
+    .recent-trades-panel .data-table td.empty-state {
+        flex: 1 1 100%;
+        padding: 24px 12px;
+        text-align: center;
+    }
+    .active-positions-panel .data-table td:nth-child(1),
+    .recent-trades-panel .data-table td:nth-child(1) {
+        order: 1;
+        flex: 1 1 100%;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding-bottom: 6px;
+        border-bottom: 1px dashed var(--border-subtle);
+    }
+    .active-positions-panel .data-table td:nth-child(1) .account-name,
+    .recent-trades-panel .data-table td:nth-child(1) .account-name {
+        display: inline;
+        margin-top: 0;
+    }
+    .active-positions-panel .data-table td:nth-child(3),
+    .recent-trades-panel .data-table td:nth-child(3) {
+        order: 2;
+        flex: 0 0 auto;
+        font-size: 0.92rem;
+    }
+    .active-positions-panel .data-table td:nth-child(4),
+    .recent-trades-panel .data-table td:nth-child(4) {
+        order: 3;
+        flex: 0 0 auto;
+    }
+    .active-positions-panel .data-table td:nth-child(5),
+    .recent-trades-panel .data-table td:nth-child(5) {
+        order: 4;
+        flex: 0 0 auto;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    .active-positions-panel .data-table td:nth-child(9),
+    .recent-trades-panel .data-table td:nth-child(9) {
+        order: 5;
+        flex: 0 0 auto;
+        margin-left: auto;
+        text-align: right;
+    }
+    .recent-trades-panel .data-table td:nth-child(9) {
+        font-size: 0.9rem;
+    }
+    .active-positions-panel .data-table td:nth-child(2),
+    .recent-trades-panel .data-table td:nth-child(2) {
+        order: 6;
+        flex: 1 1 100%;
+    }
+    .active-positions-panel .data-table .bot-cell,
+    .recent-trades-panel .data-table .bot-cell {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+    }
+    .active-positions-panel .data-table .bot-id-text,
+    .recent-trades-panel .data-table .bot-id-text {
+        white-space: normal;
+        word-break: break-word;
+    }
+    .active-positions-panel .data-table td:nth-child(6),
+    .active-positions-panel .data-table td:nth-child(7),
+    .recent-trades-panel .data-table td:nth-child(6),
+    .recent-trades-panel .data-table td:nth-child(7) {
+        order: 7;
+        flex: 1 1 calc(50% - 6px);
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-sm);
+        padding: 6px 8px;
+    }
+    .active-positions-panel .data-table td:nth-child(7),
+    .recent-trades-panel .data-table td:nth-child(7) {
+        order: 8;
+    }
+    .active-positions-panel .data-table td:nth-child(6)::before,
+    .recent-trades-panel .data-table td:nth-child(6)::before {
+        content: "Entry";
+        display: block;
+        font-family: var(--font-ui);
+        font-size: 0.6rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+    }
+    .active-positions-panel .data-table td:nth-child(7)::before {
+        content: "Current";
+        display: block;
+        font-family: var(--font-ui);
+        font-size: 0.6rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+    }
+    .recent-trades-panel .data-table td:nth-child(7)::before {
+        content: "Exit";
+        display: block;
+        font-family: var(--font-ui);
+        font-size: 0.6rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+    }
+    .active-positions-panel .data-table td:nth-child(8),
+    .recent-trades-panel .data-table td:nth-child(8) {
+        order: 9;
+        flex: 1 1 100%;
+    }
+    .active-positions-panel .data-table .sltp-line,
+    .recent-trades-panel .data-table .sltp-line {
+        flex-wrap: wrap;
+    }
+    .recent-trades-panel .data-table td:nth-child(10) {
+        order: 10;
+        flex: 1 1 100%;
+        max-width: none;
+    }
+    .recent-trades-panel .data-table .reason-chip {
+        white-space: normal;
+    }
+    .active-positions-panel .data-table td:nth-child(10) {
+        order: 10;
+        flex: 1 1 auto;
+        font-size: 0.7rem;
+    }
+    .active-positions-panel .data-table td:nth-child(10)::before {
+        content: "Open ";
+        color: var(--text-muted);
+    }
+    .active-positions-panel .data-table td:nth-child(11) {
+        order: 11;
+        flex: 0 0 auto;
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .active-positions-panel .data-table td:nth-child(11) .log-btn {
+        padding: 6px 12px;
+        font-size: 0.75rem;
+        margin-right: 0 !important;
+    }
+    .recent-trades-panel .data-table td:nth-child(11) {
+        order: 11;
+        flex: 1 1 100%;
+        padding-top: 6px;
+        border-top: 1px dashed var(--border-subtle);
+    }
+}
+
