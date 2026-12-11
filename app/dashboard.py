@@ -13,10 +13,11 @@ from app.db import get_db_connection
 import json
 import asyncio
 import math
+from decimal import ROUND_HALF_UP, Decimal
 import re
 from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
-from app.accounts import get_account_registry
+from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
                              compute_profit_factor)
 import logging
@@ -202,6 +203,40 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "portfolio.db"
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+# Money is shown in the account's own currency. These mirror what the page's formatMoney gets
+# from Intl.NumberFormat('en-US', {style: 'currency'}), so the server-rendered first paint and
+# the live updates read the same. A code missing here is written as its ISO code.
+_CURRENCY_SYMBOLS = {
+    "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "AUD": "A$", "CAD": "CA$", "NZD": "NZ$",
+    "HKD": "HK$", "CNY": "CN¥", "KRW": "₩", "INR": "₹", "VND": "₫",
+}
+_ZERO_DECIMAL_CURRENCIES = {"JPY", "KRW", "VND", "CLP", "ISK"}
+
+
+def format_money(value, currency: Optional[str] = FALLBACK_CURRENCY, signed: bool = False) -> str:
+    """An amount in `currency` ("¥151,832", "-$12.30"); a None currency (a scope mixing
+    currencies) gives the bare number. signed puts "+" before a gain."""
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    if math.isnan(n):
+        n = 0.0
+    code = (currency or "").upper()
+    decimals = 0 if code in _ZERO_DECIMAL_CURRENCIES else 2
+    symbol = _CURRENCY_SYMBOLS.get(code, f"{code}\u00a0" if code else "")
+    # Round half up, as Intl.NumberFormat does (Python's format would round half to even).
+    rounded = Decimal(str(abs(n))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    number = f"{rounded:,.{decimals}f}"
+    if rounded == 0:
+        sign = ""
+    else:
+        sign = "-" if n < 0 else ("+" if signed and n > 0 else "")
+    return f"{sign}{symbol}{number}"
+
+
+templates.env.filters["money"] = format_money
 
 def get_db():
     """Get database connection."""
@@ -663,6 +698,10 @@ async def dashboard_page(request: Request):
     registry = get_account_registry()
     all_accounts = registry.list_accounts(include_unconfigured=False)
     accounts = [acc for acc in all_accounts if acc.get("account_type") == ("live" if mode == "real" else "demo")]
+    # The page's money is in the currency of the scope it opens on; the script switches it
+    # when another account is picked, from the same map.
+    currency = scope_currency(all_accounts, filter_acc)
+    account_currencies = {acc["account_id"]: acc.get("currency") or FALLBACK_CURRENCY for acc in all_accounts}
     
     response = templates.TemplateResponse(
         request=request,
@@ -673,6 +712,8 @@ async def dashboard_page(request: Request):
             "history": history,
             "pnl_history": pnl_history,
             "accounts": accounts,
+            "currency": currency,
+            "account_currencies": account_currencies,
             "current_mode": mode,
             "leaderboard": leaderboard,
             "market_sessions": get_market_sessions_info(),
@@ -687,8 +728,10 @@ async def dashboard_page(request: Request):
 
 @router.get("/api/dashboard/summary")
 async def api_dashboard_summary(account_id: str = "all"):
-    """API endpoint for portfolio summary."""
-    return get_portfolio_summary(account_id)
+    """API endpoint for portfolio summary, with the currency its money is in (None: mixed)."""
+    summary = get_portfolio_summary(account_id)
+    summary["currency"] = scope_currency(get_account_registry().list_accounts(), account_id)
+    return summary
 
 
 @router.get("/api/dashboard/positions")

@@ -86,8 +86,10 @@ def _macro_source() -> str:
 
 
 def _render_macro(call: str) -> str:
+    from app.dashboard import format_money
     env = jinja2.Environment(autoescape=True)
-    return " ".join(env.from_string(_macro_source() + call).render().split())
+    env.filters["money"] = format_money
+    return " ".join(env.from_string(_macro_source() + call).render(currency="USD").split())
 
 
 def test_first_paint_says_the_runner_exits_at_its_stop():
@@ -140,7 +142,7 @@ console.log(JSON.stringify({
 def cells(tmp_path_factory):
     html = DASHBOARD.read_text(encoding="utf-8")
     src = html[html.rindex("<script>") + len("<script>"):html.rindex("</script>")]
-    js = HARNESS % {"functions": "\n".join(_function(src, n) for n in ("escapeHtml", "sltpLineHtml", "sltpCellHtml"))}
+    js = HARNESS % {"functions": "\n".join(_function(src, n) for n in ("escapeHtml", "formatMoney", "sltpLineHtml", "sltpCellHtml"))}
     path = tmp_path_factory.mktemp("sltp") / "harness.js"
     path.write_text(js, encoding="utf-8")
     run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=30)

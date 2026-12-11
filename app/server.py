@@ -501,6 +501,7 @@ class MarketSnapshot(BaseModel):
     account_label: Optional[str] = None
     account_balance: float = 10000.0
     account_equity: float = 10000.0
+    account_currency: Optional[str] = None  # deposit currency (Account.Asset.Name), e.g. "JPY"
     # Used margin as cTrader reports it (Account.Margin). None from a cBot build that predates
     # the field, in which case check_risk falls back to its per-lot estimate.
     account_margin: Optional[float] = None
@@ -863,6 +864,7 @@ def _resolve_account(snapshot: MarketSnapshot) -> str:
         label=snapshot.account_label,
         balance=snapshot.account_balance,
         equity=snapshot.account_equity,
+        currency=snapshot.account_currency,
     )
 
 # ---- Judas position-management guardrails ----
@@ -2594,7 +2596,8 @@ async def handle_telemetry_tick(request: dict):
             account_type=account_type,
             label=account_label,
             balance=balance,
-            equity=equity
+            equity=equity,
+            currency=request.get("account_currency"),
         )
         
         symbol = request.get("symbol")
@@ -2751,7 +2754,8 @@ async def report_position(request: dict):
             account_type=account_type,
             label=account_label,
             balance=account_balance,
-            equity=account_equity
+            equity=account_equity,
+            currency=request.get("account_currency"),
         )
         
         if action == "open":

@@ -5,6 +5,41 @@ from typing import List, Dict, Optional, Generator, Any
 from app.db import get_db_connection
 logger = logging.getLogger(__name__)
 
+# The currency money is shown in for an account whose bots have not reported its deposit
+# currency yet (cBots built before they sent `account_currency`). It keeps the old "$" display.
+FALLBACK_CURRENCY = "USD"
+
+
+def normalize_currency(code: Optional[str]) -> Optional[str]:
+    """An ISO 4217 code ("JPY") from a bot's report, or None for anything that is not one."""
+    if not isinstance(code, str):
+        return None
+    code = code.strip().upper()
+    if len(code) == 3 and code.isascii() and code.isalpha():
+        return code
+    return None
+
+
+def scope_currency(accounts: List[Dict], scope: str) -> Optional[str]:
+    """The one currency the money of a dashboard scope is in.
+
+    scope is an account_id, or "live" / "demo" / "all" for the configured accounts of that type.
+    Returns None when the scope spans accounts in different currencies: their sums mix units,
+    so the dashboard shows the bare number rather than one currency's sign.
+    """
+    if scope not in ("all", "live", "demo"):
+        for acc in accounts:
+            if acc.get("account_id") == scope:
+                return acc.get("currency") or FALLBACK_CURRENCY
+        return FALLBACK_CURRENCY
+    codes = {acc.get("currency") or FALLBACK_CURRENCY
+             for acc in accounts
+             if scope == "all" or acc.get("account_type") == scope}
+    if not codes:
+        return FALLBACK_CURRENCY
+    return codes.pop() if len(codes) == 1 else None
+
+
 def parse_dashboard_accounts_env() -> List[Dict]:
     """
     Read DASHBOARD_ACCOUNTS from env.
@@ -84,6 +119,15 @@ class AccountRegistry:
             );
             """)
             conn.commit()
+            # The account's deposit currency, as its cBots report it. Nullable: until a bot
+            # reports it the dashboard falls back to FALLBACK_CURRENCY. Its own step after the
+            # commit, because on PostgreSQL a failed ALTER (column already there) rolls back the
+            # whole transaction.
+            try:
+                cursor.execute("ALTER TABLE accounts ADD COLUMN currency TEXT")
+                conn.commit()
+            except Exception:
+                pass  # already present
             
     def seed_from_env(self):
         for acc in parse_dashboard_accounts_env():
@@ -103,10 +147,13 @@ class AccountRegistry:
             """, (account_id, account_number, account_type, label))
             conn.commit()
             
-    def upsert_from_bot(self, account_number: str, account_type: str, label: Optional[str], balance: float, equity: float) -> str:
+    def upsert_from_bot(self, account_number: str, account_type: str, label: Optional[str], balance: float, equity: float,
+                        currency: Optional[str] = None) -> str:
         acc_type = account_type.lower() if account_type else "demo"
         if acc_type not in ("live", "demo"):
             acc_type = "demo"
+        # A bot that does not send it (older build) leaves the stored currency alone.
+        currency = normalize_currency(currency)
             
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -138,6 +185,10 @@ class AccountRegistry:
                 if label is not None:
                     update_query += ", label = ?"
                     params.append(label)
+
+                if currency is not None:
+                    update_query += ", currency = ?"
+                    params.append(currency)
                     
                 update_query += " WHERE account_id = ?"
                 params.append(account_id)
@@ -148,9 +199,9 @@ class AccountRegistry:
                 final_label = label or f"{acc_type.upper()} {account_number}"
                 
                 cursor.execute("""
-                INSERT INTO accounts (account_id, account_number, account_type, label, last_balance, last_equity, last_seen, is_configured)
-                VALUES (?, ?, ?, ?, ?, ?, datetime('now'), 0)
-                """, (account_id, account_number, acc_type, final_label, balance, equity))
+                INSERT INTO accounts (account_id, account_number, account_type, label, last_balance, last_equity, last_seen, is_configured, currency)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'), 0, ?)
+                """, (account_id, account_number, acc_type, final_label, balance, equity, currency))
                 
             conn.commit()
             return account_id
@@ -184,7 +235,7 @@ class AccountRegistry:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             query = """
-            SELECT account_id, account_number, account_type, label, last_balance, last_equity, last_seen, is_configured
+            SELECT account_id, account_number, account_type, label, last_balance, last_equity, last_seen, is_configured, currency
             FROM accounts
             """
             if not include_unconfigured:

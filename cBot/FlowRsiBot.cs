@@ -468,6 +468,7 @@ namespace cAlgo.Robots
             public string account_type { get; set; }
             public string account_label { get; set; }
             public double account_balance { get; set; }
+            public string account_currency { get; set; }
             public double account_equity { get; set; }
             public double account_margin { get; set; }
             public double fast_rsi { get; set; }
@@ -521,8 +522,13 @@ namespace cAlgo.Robots
         #endregion
 
         #region cTrader Lifecycle
+        // Deposit currency ("JPY", "USD"), read once on the cBot thread and sent with every
+        // account report so the dashboard shows money in the account's own currency.
+        private string _accountCurrency;
+
         protected override void OnStart()
         {
+            _accountCurrency = Account.Asset?.Name;
             Print($"[FlowRSI] Initializing cBot '{BotId}' on {SymbolName} ({TimeFrame})");
 
             try
@@ -1372,6 +1378,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "Live" : "Demo",
                     account_label = AccountLabel,
                     account_balance = Math.Round(Account.Balance, 2),
+                    account_currency = _accountCurrency,
                     account_equity = Math.Round(DashboardEquity(), 2),
                     account_margin = Math.Round(Account.Margin, 2),
                     fast_rsi = Math.Round(fastRsiCurr, 2),
@@ -3228,6 +3235,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity()
                 };
 
@@ -3285,6 +3293,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity()
                 };
 
@@ -3356,6 +3365,7 @@ namespace cAlgo.Robots
                     account_type = accType,
                     account_label = accLabel,
                     account_balance = accBalance,
+                    account_currency = _accountCurrency,
                     account_equity = accEquity
                 };
 
@@ -3534,6 +3544,7 @@ namespace cAlgo.Robots
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = Account.BrokerName,
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity()
                 };
 
@@ -3613,6 +3624,7 @@ namespace cAlgo.Robots
                     account_type = accType,
                     account_label = accLabel,
                     account_balance = accBalance,
+                    account_currency = _accountCurrency,
                     account_equity = accEquity
                 };
 

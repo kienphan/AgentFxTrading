@@ -79,8 +79,13 @@ namespace cAlgo.Robots
             get { return RunningMode == RunningMode.RealTime; }
         }
 
+        // Deposit currency ("JPY", "USD"), read once on the cBot thread and sent with every
+        // account report so the dashboard shows money in the account's own currency.
+        private string _accountCurrency;
+
         protected override void OnStart()
         {
+            _accountCurrency = Account.Asset?.Name;
             if (TimeFrame != TimeFrame.Minute15)
             {
                 Print("MtfChartBot trades only on an M15 chart. Stop.");
@@ -635,6 +640,7 @@ namespace cAlgo.Robots
                 account_number = Account.Number.ToString(),
                 account_type = Account.IsLive ? "live" : "demo",
                 account_balance = Account.Balance,
+                account_currency = _accountCurrency,
                 account_equity = Account.Equity,
             });
             JournalEvent("fill", pos.Comment, new Dictionary<string, object>
@@ -682,6 +688,7 @@ namespace cAlgo.Robots
                 account_number = Account.Number.ToString(),
                 account_type = Account.IsLive ? "live" : "demo",
                 account_balance = Account.Balance,
+                account_currency = _accountCurrency,
                 account_equity = Account.Equity,
             });
             JournalEvent("close", pos.Comment, new Dictionary<string, object>

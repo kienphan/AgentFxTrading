@@ -1106,8 +1106,8 @@ def test_pnl_chart_maps_series_to_datasets(tmp_path):
     axes and tooltip in the unit the server reported."""
     html = DASHBOARD.read_text(encoding="utf-8")
     functions = [_dashboard_function(html, name) for name in
-                 ("escapeHtml", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull", "lbCurveMoney",
-                  "lbEnsureCurveChart", "renderBotPnlCurves")]
+                 ("escapeHtml", "formatMoney", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull",
+                  "lbCurveMoney", "lbEnsureCurveChart", "renderBotPnlCurves")]
     data = {"unit": "usd", "series": [
         {"bot_id": "A", "bot_name": "Bot A", "net": 20.0, "basis": "usd",
          "points": [{"t": 1788231600000, "v": 0.0}, {"t": 1788318000000, "v": 20.0}]},
