@@ -17,7 +17,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.accounts import parse_dashboard_accounts_env
 from app.db import get_db_connection
+from dotenv import load_dotenv
+
+load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("SyncManualTrades")
@@ -25,8 +29,14 @@ logger = logging.getLogger("SyncManualTrades")
 PROBE_ALGO_PATH = Path("/root/cAlgo/Sources/Robots/probe.algo")
 CTID_PWD_PATH = Path("/root/ctrader_data/ctid_pwd")
 CTID_EMAIL = "senior1206@gmail.com"
-ACCOUNT_NUMBER = "6094347"
-ACCOUNT_ID = "live-6094347"
+
+
+def _live_account() -> tuple[str, str]:
+    """(account_number, account_id) of the configured live account, from DASHBOARD_ACCOUNTS."""
+    for acc in parse_dashboard_accounts_env():
+        if acc["account_type"] == "live":
+            return acc["account_number"], acc["account_id"]
+    raise RuntimeError("No live account configured in DASHBOARD_ACCOUNTS")
 
 
 def ensure_probe_algo():
@@ -51,6 +61,7 @@ def run_probe_and_collect_trades():
     if not ensure_probe_algo():
         raise RuntimeError("probe.algo could not be found or built")
 
+    account_number, _ = _live_account()
     cmd = [
         "docker", "run", "--rm",
         "-v", f"{PROJECT_ROOT}:/workspace",
@@ -59,7 +70,7 @@ def run_probe_and_collect_trades():
         "run", str(PROBE_ALGO_PATH),
         f"--ctid={CTID_EMAIL}",
         f"--pwd-file={CTID_PWD_PATH}",
-        f"--account={ACCOUNT_NUMBER}",
+        f"--account={account_number}",
         "--symbol=USDJPY",
         "--period=m15",
         "--full-access",
@@ -92,6 +103,7 @@ def sync_trades_to_db(trades):
     if not trades:
         return 0, []
 
+    _, account_id = _live_account()
     conn = get_db_connection()
     try:
         pids = [int(t["pid"]) for t in trades if t.get("pid")]
@@ -145,7 +157,7 @@ def sync_trades_to_db(trades):
                 "exit_price": float(t.get("closePrice", 0)),
                 "pnl": float(t.get("net", 0)),
                 "status": "closed",
-                "account_id": ACCOUNT_ID,
+                "account_id": account_id,
                 "created_at": t.get("entryTime") + "+00",
                 "ctrader_id": pid,
                 "sl_price": None,
