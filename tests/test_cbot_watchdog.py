@@ -4,6 +4,7 @@ root = Path(__file__).resolve().parent.parent
 if str(root) not in sys.path:
     sys.path.insert(0, str(root))
 
+import json
 import pytest
 import time
 from datetime import datetime, timezone, timedelta
@@ -730,9 +731,8 @@ def test_watchdog_heals_all_day_bot_with_stalled_bars(mock_get_pm, mock_dm):
     mock_pm.get_cbot_configs.return_value = [{"name": FLOWRSI_BOT, "run_command": FLOWRSI_RUN_COMMAND}]
     mock_get_pm.return_value = mock_pm
 
-    now = datetime.now(timezone.utc)
-    _stream(FLOWRSI_BOT, "2026-09-24T08:45:00", now - timedelta(minutes=60), now)
-    actions = CbotWatchdog(stale_feed_seconds=2400).check_and_heal()
+    _stream(FLOWRSI_BOT, "2026-09-24T08:45:00", NOW - timedelta(minutes=60), NOW)
+    actions = CbotWatchdog(stale_feed_seconds=2400).check_and_heal(now_utc=NOW)   # a Thursday
 
     assert [a["name"] for a in actions] == [FLOWRSI_BOT]
     assert "no bar handled" in actions[0]["reason"]
@@ -746,3 +746,182 @@ def test_status_exposes_the_bar_heartbeat():
     assert beat["last_bar"] == "2026-09-24T08:45:00"
     assert 200 <= beat["bar_age"] <= 300
     assert beat["tick_age"] < 60
+
+
+def test_bar_stall_ignores_timer_ticks_after_the_friday_close():
+    """FlowRSI's OnTimer keeps sending ticks over the weekend; that is no stalled bar pipeline."""
+    friday_night = datetime(2026, 12, 11, 23, 0, tzinfo=timezone.utc)
+    _stream(FLOWRSI_BOT, "2026-12-11T21:00:00", friday_night - timedelta(minutes=121), friday_night)
+    assert CbotWatchdog(stale_feed_seconds=2400)._stale_feed_reason(
+        FLOWRSI_BOT, FLOWRSI_RUN_COMMAND, friday_night) is None
+
+
+# --- Weekend sleep ----------------------------------------------------------
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc)
+
+
+def test_weekend_sleep_window_follows_new_york_time():
+    # Winter (EST): Friday 17:10 NY = 22:10 UTC, Sunday 16:30 NY = 21:30 UTC
+    assert wd.weekend_sleep_key(_utc(2026, 12, 11, 22, 9)) is None
+    assert wd.weekend_sleep_key(_utc(2026, 12, 11, 22, 10)) == "2026-12-11"
+    assert wd.weekend_sleep_key(_utc(2026, 12, 12, 15, 0)) == "2026-12-11"
+    assert wd.weekend_sleep_key(_utc(2026, 12, 13, 21, 29)) == "2026-12-11"
+    assert wd.weekend_sleep_key(_utc(2026, 12, 13, 21, 30)) is None
+    # Summer (EDT): one hour earlier in UTC
+    assert wd.weekend_sleep_key(_utc(2026, 7, 10, 21, 9)) is None
+    assert wd.weekend_sleep_key(_utc(2026, 7, 10, 21, 10)) == "2026-07-10"
+    assert wd.weekend_sleep_key(_utc(2026, 7, 12, 20, 29)) == "2026-07-10"
+    assert wd.weekend_sleep_key(_utc(2026, 7, 12, 20, 30)) is None
+    assert wd.weekend_sleep_key(_utc(2026, 12, 14, 3, 0)) is None   # Monday
+
+
+def test_crypto_bots_trade_through_the_weekend():
+    assert wd.trades_through_weekend("run Bot.algo --symbol=BTCUSD --period=h1")
+    assert wd.trades_through_weekend('run Bot.algo --symbol="ethusd" --period=h1')
+    assert not wd.trades_through_weekend("run Bot.algo --symbol=XAUUSD --period=h1")
+    assert not wd.trades_through_weekend(None)
+
+
+class _SleepDocker:
+    """Docker stand-in: a set of running containers that stop/start/restart act on."""
+    is_available = True
+
+    def __init__(self, running):
+        self.running = set(running)
+        self.stuck = set()
+        self.fail_stop = set()
+        self.calls = []
+
+    def running_container_names(self):
+        return set(self.running)
+
+    def stop_container(self, name):
+        self.calls.append(("stop", name))
+        if name in self.fail_stop:
+            return {"success": False, "message": "daemon busy"}
+        self.running.discard(name)
+        return {"success": True, "message": f"Container {name} stopped"}
+
+    def start_container(self, name, command):
+        self.calls.append(("start", name))
+        self.running.add(name)
+        return {"success": True, "message": f"Container {name} started"}
+
+    def restart_container(self, name, timeout=10):
+        self.calls.append(("restart", name))
+        return {"success": True, "message": "restarted"}
+
+    def get_container_status(self, name):
+        return {"status": "running" if name in self.running else "exited"}
+
+    def check_cbot_health(self, name):
+        if name not in self.running:
+            return {"status": "exited", "healthy": False, "stuck": False, "reason": "Container is exited"}
+        if name in self.stuck:
+            return {"status": "running", "healthy": False, "stuck": True,
+                    "reason": "cBot instance stopped inside container ('stopped by user')"}
+        return {"status": "running", "healthy": True, "stuck": False, "reason": "Healthy and running"}
+
+    def of(self, kind):
+        return [name for k, name in self.calls if k == kind]
+
+
+SLEEP_CONFIGS = [
+    {"name": "cbot-fx", "run_command": "docker run img run Bot.algo --symbol=EURJPY --period=m15"},
+    {"name": "cbot-gold", "run_command": "docker run img run Bot.algo --symbol=XAUUSD --period=h1"},
+    {"name": "cbot-btc", "run_command": "docker run img run Bot.algo --symbol=BTCUSD --period=h1"},
+    {"name": "cbot-off", "run_command": "docker run img run Bot.algo --symbol=GBPUSD --period=m15"},
+]
+FRIDAY_CLOSE = _utc(2026, 12, 11, 22, 15)
+SATURDAY = _utc(2026, 12, 12, 15, 0)
+SUNDAY_REOPEN = _utc(2026, 12, 13, 21, 31)
+
+
+@pytest.fixture
+def sleep_env(tmp_path):
+    docker = _SleepDocker({"cbot-fx", "cbot-gold", "cbot-btc", "unrelated-container"})
+    pm = MagicMock()
+    pm.get_cbot_configs.return_value = SLEEP_CONFIGS
+    with patch.object(wd, "docker_manager", docker), patch.object(wd, "get_portfolio_manager", return_value=pm):
+        yield docker, tmp_path / "weekend_sleep.json"
+
+
+def _saved(path):
+    return json.loads(path.read_text())
+
+
+def test_weekend_sleep_stops_bots_after_the_close_and_starts_them_before_the_reopen(sleep_env):
+    docker, state = sleep_env
+    watchdog = CbotWatchdog(weekend_sleep_state=state)
+
+    watchdog.check_and_heal(now_utc=_utc(2026, 12, 11, 20, 0))      # Friday, market still open
+    assert docker.calls == []
+
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE)
+    # Running FX/gold bots stop; the crypto bot, the stopped bot and other containers are left alone.
+    assert docker.of("stop") == ["cbot-fx", "cbot-gold"]
+    assert docker.running == {"cbot-btc", "unrelated-container"}
+    assert _saved(state)["stopped"] == ["cbot-fx", "cbot-gold"]
+
+    # Saturday: nothing stopped again, and the bot still running is healed as usual.
+    docker.stuck = {"cbot-btc"}
+    watchdog.check_and_heal(now_utc=SATURDAY)
+    assert docker.of("stop") == ["cbot-fx", "cbot-gold"]
+    assert docker.of("restart") == ["cbot-btc"]
+    docker.stuck = set()
+
+    watchdog.check_and_heal(now_utc=SUNDAY_REOPEN)
+    assert docker.of("start") == ["cbot-fx", "cbot-gold"]
+    assert docker.running == {"cbot-fx", "cbot-gold", "cbot-btc", "unrelated-container"}
+    assert _saved(state)["stopped"] == []
+
+    watchdog.check_and_heal(now_utc=SUNDAY_REOPEN + timedelta(minutes=1))
+    assert docker.of("start") == ["cbot-fx", "cbot-gold"]               # started once
+
+
+def test_weekend_sleep_survives_a_service_restart(sleep_env):
+    docker, state = sleep_env
+    CbotWatchdog(weekend_sleep_state=state).check_and_heal(now_utc=FRIDAY_CLOSE)
+
+    docker.running.add("cbot-fx")                                       # started by hand on Saturday
+    restarted = CbotWatchdog(weekend_sleep_state=state)                 # agentfx restarted
+    restarted.check_and_heal(now_utc=SATURDAY)
+    assert docker.of("stop") == ["cbot-fx", "cbot-gold"]                # not stopped a second time
+
+    restarted.check_and_heal(now_utc=SUNDAY_REOPEN)
+    assert docker.of("start") == ["cbot-gold"]                          # cbot-fx was already up
+    assert "cbot-fx" in docker.running and "cbot-gold" in docker.running
+
+
+def test_weekend_sleep_retries_a_failed_stop(sleep_env):
+    docker, state = sleep_env
+    docker.fail_stop = {"cbot-gold"}
+    watchdog = CbotWatchdog(weekend_sleep_state=state)
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE)
+    assert _saved(state) == {"weekend": "2026-12-11", "stopped": ["cbot-fx"], "pending": ["cbot-gold"]}
+
+    docker.fail_stop = set()
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE + timedelta(minutes=1))
+    assert _saved(state) == {"weekend": "2026-12-11", "stopped": ["cbot-fx", "cbot-gold"], "pending": []}
+    assert docker.running == {"cbot-btc", "unrelated-container"}
+
+
+def test_weekend_sleep_is_off_without_a_state_path(sleep_env):
+    docker, _ = sleep_env
+    CbotWatchdog().check_and_heal(now_utc=SATURDAY)
+    assert docker.of("stop") == []
+    assert CbotWatchdog().get_status()["weekend_sleep"]["enabled"] is False
+
+
+def test_weekend_sleep_skips_a_bot_whose_config_was_deleted(sleep_env):
+    docker, state = sleep_env
+    watchdog = CbotWatchdog(weekend_sleep_state=state)
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE)
+
+    wd.get_portfolio_manager.return_value.get_cbot_configs.return_value = [
+        c for c in SLEEP_CONFIGS if c["name"] != "cbot-gold"]
+    watchdog.check_and_heal(now_utc=SUNDAY_REOPEN)
+    assert docker.of("start") == ["cbot-fx"]
+    assert _saved(state)["stopped"] == []
