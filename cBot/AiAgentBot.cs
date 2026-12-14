@@ -513,6 +513,8 @@ namespace cAlgo.Robots
             _dSeries = CreateDataSeries();
 
             Positions.Closed += OnPositionClosed;
+            RestoreDayStats();
+            RestoreBotState();
 
             // Sync account balance & equity to server immediately on start
             _ = SendAccountHeartbeatAsync();
@@ -623,6 +625,7 @@ namespace cAlgo.Robots
                     atr_pips = Math.Round(atrInPipsVal, 1),
                     day_pnl = Math.Round(_dayPnl, 2),
                     trades_today = _tradesToday,
+                    loss_streak = _lossStreak,
                     account_number = Account.Number.ToString(),
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? null : AccountLabel.Trim(),
@@ -1040,6 +1043,7 @@ namespace cAlgo.Robots
             };
 
             _macroTmsCache = signals;
+            SaveBotState(now: true);   // written only when the bias lock changed
             _macroTmsCacheBucket = bucket;
             return signals;
         }
@@ -1308,6 +1312,134 @@ namespace cAlgo.Robots
         // ==========================================
         // POSITION MEMORY (MFE / Giveback)
         // ==========================================
+        #region State across restarts
+        // A restart used to start the day at 0 trades, 0 P&L and no loss streak (lifting the
+        // MaxLossStreak guard for the rest of the day, and showing the AI a clean day), and to
+        // forget the macro bias lock (the first bias after a start was taken without the
+        // separation and lockout a flip needs). The day comes back from the account history, the
+        // lock from a small state file. Live only: a backtest never reads or writes it.
+
+        private class BotStateDoc
+        {
+            public string MacroTimeFrame { get; set; }
+            public string ConfirmedBias { get; set; }
+            public DateTime FlipBarTime { get; set; }
+            public string CrossDir { get; set; }
+            public DateTime CrossBarTime { get; set; }
+        }
+
+        private BotStateDoc CurrentBotState() => new BotStateDoc
+        {
+            MacroTimeFrame = TmsTimeFrame.Name,
+            ConfirmedBias = _lastConfirmedMacroBias,
+            FlipBarTime = _lastMacroFlipBarTime,
+            CrossDir = _lastMacroCrossDir,
+            CrossBarTime = _lastMacroCrossBarTime,
+        };
+
+        private const string BotStateDir = "/root/ctrader_data/bot_state";
+        private string _lastSavedBotState;
+        private DateTime _lastBotStateSaveUtc = DateTime.MinValue;
+        private bool _botStateSaveErrorLogged;
+
+        private string BotStateFile()
+        {
+            string name = new string((BotId + "_" + SymbolName)
+                .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_').ToArray());
+            return System.IO.Path.Combine(BotStateDir, name + ".json");
+        }
+
+        /// <summary>The state the previous process left, or null (none, unreadable, or a backtest).</summary>
+        private BotStateDoc LoadBotState()
+        {
+            if (RunningMode != RunningMode.RealTime) return null;
+            string path = BotStateFile();
+            try
+            {
+                if (!System.IO.File.Exists(path)) return null;
+                return JsonSerializer.Deserialize<BotStateDoc>(System.IO.File.ReadAllText(path));
+            }
+            catch (Exception ex)
+            {
+                Print($"[State] Ignoring unreadable {path}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>Writes the state when it changed. `now` false (a value that moves often, such
+        /// as an equity high-watermark) writes at most once a minute.</summary>
+        private void SaveBotState(bool now)
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+            if (!now && (DateTime.UtcNow - _lastBotStateSaveUtc).TotalSeconds < 60) return;
+            try
+            {
+                string json = JsonSerializer.Serialize(CurrentBotState());
+                if (json == _lastSavedBotState) return;
+                string path = BotStateFile();
+                System.IO.Directory.CreateDirectory(BotStateDir);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, json);
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                System.IO.File.Move(tmp, path);
+                _lastSavedBotState = json;
+                _lastBotStateSaveUtc = DateTime.UtcNow;
+            }
+            catch (Exception ex)
+            {
+                if (_botStateSaveErrorLogged) return;
+                _botStateSaveErrorLogged = true;
+                Print($"[State] Could not save {BotStateFile()}: {ex.Message}");
+            }
+        }
+
+        private void RestoreBotState()
+        {
+            var saved = LoadBotState();
+            if (saved == null || saved.MacroTimeFrame != TmsTimeFrame.Name || string.IsNullOrEmpty(saved.ConfirmedBias)) return;
+            _lastConfirmedMacroBias = saved.ConfirmedBias;
+            _lastMacroFlipBarTime = saved.FlipBarTime;
+            _lastMacroCrossDir = saved.CrossDir;
+            _lastMacroCrossBarTime = saved.CrossBarTime;
+            Print($"[State] Macro bias lock restored: {saved.ConfirmedBias} (last flip {saved.FlipBarTime:yyyy-MM-dd HH:mm}, " +
+                  $"cross {saved.CrossDir ?? "none"} at {saved.CrossBarTime:yyyy-MM-dd HH:mm})");
+        }
+
+        /// <summary>Today's closed trades from the account history, counted as OnPositionClosed
+        /// counts them: one per position, at its final close, in closing order.</summary>
+        private void RestoreDayStats()
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+            try
+            {
+                DateTime today = Server.Time.Date;
+                var openIds = new HashSet<int>(GetBotPositions().Select(p => p.Id));
+                var finalDeal = new Dictionary<int, HistoricalTrade>();
+                foreach (var deal in History)
+                {
+                    if (deal.Label != "AI_Agent" || deal.SymbolName != SymbolName) continue;
+                    if (deal.ClosingTime.Date != today || openIds.Contains(deal.PositionId)) continue;
+                    if (!finalDeal.TryGetValue(deal.PositionId, out var seen) || deal.ClosingTime > seen.ClosingTime)
+                        finalDeal[deal.PositionId] = deal;
+                }
+                foreach (var deal in finalDeal.Values.OrderBy(d => d.ClosingTime))
+                {
+                    _dayPnl += deal.NetProfit;
+                    _tradesToday++;
+                    _lossStreak = deal.NetProfit < LossStreakThreshold ? _lossStreak + 1 : 0;
+                }
+                _lastClosedTradeDay = Server.Time.DayOfYear;
+                if (_tradesToday > 0)
+                    Print($"[State] Day restored from history: {_tradesToday} closed trade(s), P&L {_dayPnl:F2}, loss streak {_lossStreak}");
+            }
+            catch (Exception ex)
+            {
+                Print($"[State] Day stats not restored: {ex.Message}");
+            }
+        }
+
+        #endregion
+
         private Position[] GetBotPositions()
         {
             return Positions.FindAll("AI_Agent", SymbolName);

@@ -552,6 +552,7 @@ namespace cAlgo.Robots
 
                 // 2. Initialize Equity High-Watermark
                 _highWatermarkEquity = Account.Equity;
+                RestoreBotState();
 
                 // 3. Initialize News Filter
                 if (EnableNewsFilter && RunningMode == RunningMode.RealTime)
@@ -1196,6 +1197,7 @@ namespace cAlgo.Robots
                 tdi_level = tdiLevel,
                 bias_source = biasSource
             };
+            SaveBotState(now: true);   // written only when the bias lock (or breaker) changed
             _macroTmsCacheBucket = bucket;
 
             return _macroTmsCache;
@@ -2245,17 +2247,20 @@ namespace cAlgo.Robots
                 _lastCircuitBreakerResetDate = currentDate;
                 _highWatermarkEquity = Account.Equity;
                 _circuitBreakerTriggered = false;
+                SaveBotState(now: true);
             }
 
             if (Account.Equity > _highWatermarkEquity)
             {
                 _highWatermarkEquity = Account.Equity;
+                SaveBotState(now: false);
             }
 
             double currentDrawdownPercent = ((_highWatermarkEquity - Account.Equity) / _highWatermarkEquity) * 100.0;
             if (currentDrawdownPercent >= HighWatermarkCutThreshold && !_circuitBreakerTriggered)
             {
                 _circuitBreakerTriggered = true;
+                SaveBotState(now: true);
                 Print($"[Circuit Breaker Triggered] Max Drawdown reached {currentDrawdownPercent:F2}% (Threshold: {HighWatermarkCutThreshold:F1}%). Halving risk & closing open positions.");
                 foreach (var pos in GetBotPositions())
                 {
@@ -2267,6 +2272,120 @@ namespace cAlgo.Robots
                 }
             }
         }
+
+        #region State across restarts
+        // A restart used to forget the macro bias lock (the first bias after a start was taken
+        // without the separation and lockout a flip needs) and the day's circuit breaker (its
+        // high-watermark restarted at the current equity and a triggered breaker let entries
+        // back in). Both live in a small state file. Live only: a backtest never touches it.
+
+        private class BotStateDoc
+        {
+            public string MacroTimeFrame { get; set; }
+            public string ConfirmedBias { get; set; }
+            public DateTime FlipBarTime { get; set; }
+            public string CrossDir { get; set; }
+            public DateTime CrossBarTime { get; set; }
+            public DateTime LockedCrossBarTime { get; set; }
+            public DateTime CircuitBreakerDate { get; set; }
+            public double HighWatermarkEquity { get; set; }
+            public bool CircuitBreakerTriggered { get; set; }
+        }
+
+        private BotStateDoc CurrentBotState() => new BotStateDoc
+        {
+            MacroTimeFrame = MacroTimeFrame.Name,
+            ConfirmedBias = _lastConfirmedMacroBias,
+            FlipBarTime = _lastMacroFlipBarTime,
+            CrossDir = _lastMacroCrossDir,
+            CrossBarTime = _lastMacroCrossBarTime,
+            LockedCrossBarTime = _lockedMacroCrossBarTime,
+            CircuitBreakerDate = _lastCircuitBreakerResetDate,
+            HighWatermarkEquity = _highWatermarkEquity,
+            CircuitBreakerTriggered = _circuitBreakerTriggered,
+        };
+
+        private const string BotStateDir = "/root/ctrader_data/bot_state";
+        private string _lastSavedBotState;
+        private DateTime _lastBotStateSaveUtc = DateTime.MinValue;
+        private bool _botStateSaveErrorLogged;
+
+        private string BotStateFile()
+        {
+            string name = new string((BotId + "_" + SymbolName)
+                .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_').ToArray());
+            return System.IO.Path.Combine(BotStateDir, name + ".json");
+        }
+
+        /// <summary>The state the previous process left, or null (none, unreadable, or a backtest).</summary>
+        private BotStateDoc LoadBotState()
+        {
+            if (RunningMode != RunningMode.RealTime) return null;
+            string path = BotStateFile();
+            try
+            {
+                if (!System.IO.File.Exists(path)) return null;
+                return JsonSerializer.Deserialize<BotStateDoc>(System.IO.File.ReadAllText(path));
+            }
+            catch (Exception ex)
+            {
+                Print($"[State] Ignoring unreadable {path}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>Writes the state when it changed. `now` false (a value that moves often, such
+        /// as an equity high-watermark) writes at most once a minute.</summary>
+        private void SaveBotState(bool now)
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+            if (!now && (DateTime.UtcNow - _lastBotStateSaveUtc).TotalSeconds < 60) return;
+            try
+            {
+                string json = JsonSerializer.Serialize(CurrentBotState());
+                if (json == _lastSavedBotState) return;
+                string path = BotStateFile();
+                System.IO.Directory.CreateDirectory(BotStateDir);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, json);
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                System.IO.File.Move(tmp, path);
+                _lastSavedBotState = json;
+                _lastBotStateSaveUtc = DateTime.UtcNow;
+            }
+            catch (Exception ex)
+            {
+                if (_botStateSaveErrorLogged) return;
+                _botStateSaveErrorLogged = true;
+                Print($"[State] Could not save {BotStateFile()}: {ex.Message}");
+            }
+        }
+
+        private void RestoreBotState()
+        {
+            var saved = LoadBotState();
+            if (saved == null) return;
+            if (saved.MacroTimeFrame == MacroTimeFrame.Name && !string.IsNullOrEmpty(saved.ConfirmedBias))
+            {
+                _lastConfirmedMacroBias = saved.ConfirmedBias;
+                _lastMacroFlipBarTime = saved.FlipBarTime;
+                _lastMacroCrossDir = saved.CrossDir ?? "none";
+                _lastMacroCrossBarTime = saved.CrossBarTime;
+                _lockedMacroCrossBarTime = saved.LockedCrossBarTime;
+                Print($"[State] Macro bias lock restored: {saved.ConfirmedBias} (last flip {saved.FlipBarTime:yyyy-MM-dd HH:mm})");
+            }
+            // The breaker is per day: yesterday's high-watermark and trigger mean nothing today.
+            if (EnableHighWatermarkCut && saved.CircuitBreakerDate == Server.Time.Date)
+            {
+                _lastCircuitBreakerResetDate = saved.CircuitBreakerDate;
+                _highWatermarkEquity = Math.Max(saved.HighWatermarkEquity, Account.Equity);
+                _circuitBreakerTriggered = saved.CircuitBreakerTriggered;
+                Print($"[State] Circuit breaker restored: high-watermark {_highWatermarkEquity:F2}, " +
+                      $"{(_circuitBreakerTriggered ? "TRIGGERED, entries blocked for the day" : "not triggered")}");
+            }
+        }
+
+        #endregion
 
         private List<Position> GetBotPositions()
         {
