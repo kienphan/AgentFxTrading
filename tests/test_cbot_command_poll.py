@@ -15,6 +15,11 @@ OWN_POSITIONS = {
     "AiAgentBot.cs": "var own = GetBotPositions();",
     "AsianRangeJudasSweepBot.cs": "var own = Positions.FindAll(label, SymbolName);",
     "FlowRsiBot.cs": "var own = GetBotPositions();",
+    # Before these polled, their containers showed NOT POLLING: Close only expired after 15 s,
+    # Close & Stop never closed anything and Pause did not stop their entries.
+    "OrbRE2Bot.cs": "var own = MyPositions();",
+    "OrbBot.cs": "var own = Positions.FindAll(BotId, SymbolName);",
+    "OrderFlowBot.cs": "var own = Positions.FindAll(BotId, SymbolName);",
 }
 BOTS = list(OWN_POSITIONS)
 
@@ -76,7 +81,7 @@ def test_commands_close_only_the_bots_own_positions_with_a_reason(name):
     assert OWN_POSITIONS[name] in body
     assert "CloseWithReason(pos, ManualCloseReason)" in body
     assert 'private const string ManualCloseReason = "Manual close (dashboard)";' in src
-    assert "private TradeResult CloseWithReason(Position pos, string reason)" in src
+    assert re.search(r"private TradeResult CloseWithReason\(Position \w+, string reason\)", src)
 
 
 @pytest.mark.parametrize("name", BOTS)
@@ -113,12 +118,29 @@ def test_judas_guards_all_six_entry_orders():
     assert len(list(_entry_orders(_src("AsianRangeJudasSweepBot.cs")))) == 6
 
 
+def test_orderflow_logs_an_entry_skipped_while_paused():
+    body = _method(_src("OrderFlowBot.cs"), "private void TryEnter(Zone zone, TradeType side, double entry, DateTime time)")
+    assert re.search(r'if \(DashboardPauseBlocks\([^)]*\)\)\s*\{\s*LogSkip\(zone, "paused_from_dashboard"\);\s*return;', body)
+
+
+@pytest.mark.parametrize("name", ["OrbRE2Bot.cs", "OrbBot.cs"])
+def test_orb_close_reason_is_the_dashboards(name):
+    """A plain "Closed" is reported as the rule that called the close: here the dashboard's."""
+    body = _method(_src(name), "private void OnPositionClosed(PositionClosedEventArgs args)")
+    assert 'reason = hasBotReason ? botReason : "Closed outside the bot";' in body
+
+
 def test_flowrsi_reports_the_manual_close_reason():
     body = _method(_src("FlowRsiBot.cs"), "private void OnPositionClosed(PositionClosedEventArgs args)")
     assert "_closeReasons.TryGetValue(pos.Id, out botReason)" in body
     assert "reason = hasBotReason ? botReason :" in body
 
 
+OWN_ONLY_LEVELS = {
+    "OrbRE2Bot.cs": "MyPositions()",
+    "OrbBot.cs": "Positions.FindAll(BotId, SymbolName)",
+    "OrderFlowBot.cs": "Positions.FindAll(BotId, SymbolName)",
+}
 LEVEL_BOTS = [*BOTS] + (["HolyBot.cs"] if (CBOT / "HolyBot.cs").exists() else [])
 
 
@@ -133,11 +155,16 @@ def test_modify_sl_tp_command_is_handled(name):
 
 
 @pytest.mark.parametrize("name", LEVEL_BOTS)
-def test_modify_sl_tp_sets_broker_levels_on_account_positions(name):
+def test_modify_sl_tp_sets_broker_levels(name):
+    """The server sends SL/TP to the position's owner only. The bots built after that rule look
+    the position up among their own; the older ones still accept any position on the account,
+    but are never sent another bot's."""
     body = _method(_src(name), "private void ExecuteSetLevelsCommand(")
-    # Any position on the account, not only this bot's: an owner that predates command polling
-    # cannot receive the command, so a same-account polling bot applies it.
-    assert "Positions.FirstOrDefault(p => p.Id == cmd.position_id.Value)" in body
+    if name in OWN_ONLY_LEVELS:
+        assert f"var pos = {OWN_ONLY_LEVELS[name]}.FirstOrDefault(p => p.Id == cmd.position_id.Value);" in body
+        assert "Positions.FirstOrDefault(" not in body
+    else:
+        assert "Positions.FirstOrDefault(p => p.Id == cmd.position_id.Value)" in body
     assert "ModifyStopLossPrice(cmd.sl_price.Value)" in body
     assert "ModifyTakeProfitPrice(cmd.tp_price.Value)" in body
     assert "cmd.sl_price.Value >= Symbol.Bid" in body

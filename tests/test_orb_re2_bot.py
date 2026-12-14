@@ -210,10 +210,12 @@ def test_the_dashboard_contract_is_kept():
 
 def test_backtests_do_not_post_to_the_live_endpoints():
     # Same guard as the other cBots: reporting is skipped outside RealTime running mode.
-    # Five bare guards (four reporters + the reconciliation sweep); the partial-close path folds
-    # the guard into one condition together with its null check.
-    assert SOURCE.count("if (RunningMode != RunningMode.RealTime) return;") == 5
+    # Six bare guards (four reporters, the reconciliation sweep, the session-state restore); the
+    # partial-close path and the session-state save fold the guard into one condition with
+    # their own check.
+    assert SOURCE.count("if (RunningMode != RunningMode.RealTime) return;") == 6
     assert "if (RunningMode != RunningMode.RealTime || position == null) return;" in SOURCE
+    assert "if (RunningMode != RunningMode.RealTime || _sessionDate == DateTime.MinValue) return;" in SOURCE
 
 
 # --- adopted labels (renaming a bot must not orphan its live position) -------------------

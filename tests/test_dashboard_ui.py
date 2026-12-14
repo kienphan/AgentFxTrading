@@ -258,6 +258,17 @@ def test_active_positions_rows_have_an_sl_tp_button():
     assert "e.target.closest('.action-sltp-pos')" in html
 
 
+def test_a_manual_positions_buttons_are_disabled():
+    """No bot owns a manual position, so the server refuses its commands: say so on the button."""
+    html = client.get("/demo/dashboard").text
+    for fn in ("function closeButtonHtml", "function levelsButtonHtml"):
+        body = html[html.index(fn):]
+        body = body[:body.index("</button>`;")]
+        assert "const manual = p.bot_id === 'manual';" in body and "manual||noId" in body
+        assert "Manual position: no bot owns it" in body
+    assert "LEVELS_FAILURE_TEXT[cmd.status]" in html and "Set the levels in cTrader." in html
+
+
 def test_a_failed_close_re_enables_the_button_on_screen():
     """The table can be re-rendered while a close waits, drawing a new "Closing…" button:
     a failure must reset the button in the table now, not only the detached one clicked."""

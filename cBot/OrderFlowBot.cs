@@ -63,6 +63,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using cAlgo.API;
 using cAlgo.API.Internals;
@@ -317,6 +318,11 @@ namespace cAlgo.Robots
         [Parameter("Reconcile Closed Deals (hours, 0=off)", Group = "Reporting", DefaultValue = 24, MinValue = 0, MaxValue = 168)]
         public int ReconcileClosedHours { get; set; }
 
+        // Dashboard commands (Close, Close & Stop, SL/TP, Pause): how often the bot asks the
+        // server for them. 0 turns them off.
+        [Parameter("Command Poll (ms, 0=off)", Group = "Reporting", DefaultValue = 2000, MinValue = 0)]
+        public int CommandPollMs { get; set; }
+
         #endregion
 
         #region State types
@@ -491,6 +497,9 @@ namespace cAlgo.Robots
             _accountCurrency = Account.Asset?.Name;
             _warmupNeeded = Math.Min(WarmupBars, MaxBarsKept);
             _tradeDate = Server.Time.Date;
+            _tradesToday = CountEntriesOn(_tradeDate);
+            if (_tradesToday > 0)
+                Print("RESTORE|trades_today={0}|max={1}", _tradesToday, MaxTradesPerDay);
             _cdDate = Server.Time.Date;
 
             _m30 = new TickBar(TimeSpan.FromMinutes(PeriodMinutes));
@@ -501,6 +510,7 @@ namespace cAlgo.Robots
             _ticks.Tick += OnTickEvent;
 
             Positions.Closed += OnPositionClosed;
+            StartCommandPoll();
             SendAccountSync();
             ResumeOpenPositions();
             ReconcileClosedDealsFromHistory();
@@ -525,6 +535,7 @@ namespace cAlgo.Robots
         protected override void OnStop()
         {
             SaveState();
+            StopCommandPoll();
             Positions.Closed -= OnPositionClosed;
             if (_ticks != null)
                 _ticks.Tick -= OnTickEvent;
@@ -1814,6 +1825,12 @@ namespace cAlgo.Robots
                 return;
             }
 
+            if (DashboardPauseBlocks($"{side} entry"))
+            {
+                LogSkip(zone, "paused_from_dashboard");
+                return;
+            }
+
             TradeResult result = ExecuteMarketOrder(side, SymbolName, volume, BotId,
                 Math.Round(slPips, 1), Math.Round(tpPips, 1), comment);
 
@@ -1860,6 +1877,24 @@ namespace cAlgo.Robots
                 return;
             _tradeDate = time.Date;
             _tradesToday = 0;
+        }
+
+        /// <summary>Positions this bot opened on `day`: open ones plus closed ones in the history,
+        /// each once. A restart used to start the day's count at 0, so MaxTradesPerDay could be
+        /// passed after one. Live only: a backtest starts with no history of its own.</summary>
+        private int CountEntriesOn(DateTime day)
+        {
+            if (RunningMode != RunningMode.RealTime) return 0;
+            var ids = new HashSet<int>();
+            foreach (Position position in Positions.FindAll(BotId, SymbolName))
+                if (position.EntryTime.Date == day) ids.Add(position.Id);
+            foreach (var deal in History)
+            {
+                if (deal.Label != BotId || deal.EntryTime.Date != day) continue;
+                if (!string.Equals(deal.SymbolName, SymbolName, StringComparison.OrdinalIgnoreCase)) continue;
+                ids.Add(deal.PositionId);
+            }
+            return ids.Count;
         }
 
         private int CountConfirmations(Zone zone, TradeType side)
@@ -2328,12 +2363,13 @@ namespace cAlgo.Robots
                 CloseWithReason(position, "Order flow reversal (delta + opposite stack)");
         }
 
-        private void CloseWithReason(Position position, string reason)
+        private TradeResult CloseWithReason(Position position, string reason)
         {
             _closeReasons[position.Id] = reason;
             TradeResult result = ClosePosition(position);
             if (result == null || !result.IsSuccessful)
                 Print("EXIT_FAIL|{0}|{1}", position.Id, result != null ? result.Error.ToString() : "no result");
+            return result;
         }
 
         #endregion
@@ -2386,6 +2422,276 @@ namespace cAlgo.Robots
                     Print("EXIT_ERROR|{0}|{1}", ex.GetType().Name, OneLine(ex.Message));
                 }
             });
+        }
+
+        #endregion
+
+        #region Dashboard commands (/api/cbot/commands)
+        // The dashboard can close this bot's positions (Close, Close & Stop), set SL/TP on an
+        // open position and pause its new entries (Pause). The server cannot reach a cBot, so the
+        // bot asks every CommandPollMs; the reply carries the pause flag and any pending commands.
+        // A command not picked up within 15 s expires on the server and is never handed out, so a
+        // bot that restarts later cannot act on a stale close. Ids already run are skipped.
+
+        private const string ManualCloseReason = "Manual close (dashboard)";
+
+        private class DashboardCommand
+        {
+            public string id { get; set; }
+            public string action { get; set; }
+            public long? position_id { get; set; }
+            public double? sl_price { get; set; }
+            public double? tp_price { get; set; }
+        }
+
+        private class DashboardCommandPoll
+        {
+            public bool paused { get; set; }
+            public List<DashboardCommand> commands { get; set; }
+        }
+
+        private CancellationTokenSource _commandPollCts;
+        private HttpClient _commandHttp;
+        private volatile bool _dashboardPaused;
+        private readonly HashSet<string> _handledCommandIds = new HashSet<string>();
+        private DateTime _lastCommandPollErrorAt = DateTime.MinValue;
+        private DateTime _lastPauseLogAt = DateTime.MinValue;
+
+        private void StartCommandPoll()
+        {
+            if (RunningMode != RunningMode.RealTime || CommandPollMs <= 0) return;
+            var baseUrl = BuildCommandBaseUrl();
+            if (baseUrl == null) return;
+
+            _commandHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            _commandPollCts = new CancellationTokenSource();
+            var token = _commandPollCts.Token;
+            var http = _commandHttp;
+            var pollUrl = $"{baseUrl}/api/cbot/commands?bot_id={Uri.EscapeDataString(BotId)}";
+            Task.Run(() => CommandPollLoopAsync(http, baseUrl, pollUrl, token), token);
+            Print($"[Dashboard] Polling {pollUrl} every {CommandPollMs} ms");
+        }
+
+        private void StopCommandPoll()
+        {
+            try { _commandPollCts?.Cancel(); } catch { }
+            _commandPollCts = null;
+        }
+
+        private string BuildCommandBaseUrl()
+        {
+            var baseUrl = ApiUrl;
+            if (string.IsNullOrWhiteSpace(baseUrl)) return null;
+
+            baseUrl = baseUrl.Trim().Trim('"', '\'', '“', '”', '‘', '’', '`');
+            const string tradePath = "/trade";
+            if (baseUrl.EndsWith(tradePath)) baseUrl = baseUrl.Substring(0, baseUrl.Length - tradePath.Length);
+            baseUrl = baseUrl.TrimEnd('/');
+            return baseUrl.StartsWith("http://") || baseUrl.StartsWith("https://") ? baseUrl : null;
+        }
+
+        private async Task CommandPollLoopAsync(HttpClient http, string baseUrl, string pollUrl, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    var response = await http.GetAsync(pollUrl, token);
+                    response.EnsureSuccessStatusCode();
+                    var body = await response.Content.ReadAsStringAsync();
+                    var poll = JsonSerializer.Deserialize<DashboardCommandPoll>(body);
+                    if (poll != null)
+                    {
+                        _dashboardPaused = poll.paused;
+                        foreach (var cmd in poll.commands ?? new List<DashboardCommand>())
+                        {
+                            if (cmd == null || string.IsNullOrEmpty(cmd.id)) continue;
+                            bool isNew;
+                            lock (_handledCommandIds) { isNew = _handledCommandIds.Add(cmd.id); }
+                            if (!isNew) continue;
+                            var command = cmd;
+                            BeginInvokeOnMainThread(() => ExecuteDashboardCommand(baseUrl, command));
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    // Keep the last known pause flag; say so at most once a minute.
+                    if ((DateTime.UtcNow - _lastCommandPollErrorAt).TotalSeconds >= 60)
+                    {
+                        _lastCommandPollErrorAt = DateTime.UtcNow;
+                        Print($"[Dashboard] Command poll failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+
+                try { await Task.Delay(CommandPollMs, token); } catch { break; }
+            }
+            try { http.Dispose(); } catch { }
+        }
+
+        /// <summary>Runs on the cBot thread. Closes this bot's positions or sets SL/TP on one of them.</summary>
+        private void ExecuteDashboardCommand(string baseUrl, DashboardCommand cmd)
+        {
+            if (cmd.action == "modify_sl_tp")
+            {
+                ExecuteSetLevelsCommand(baseUrl, cmd);
+                return;
+            }
+            var own = Positions.FindAll(BotId, SymbolName);
+            List<Position> targets;
+            if (cmd.action == "close_all")
+                targets = own.ToList();
+            else if (cmd.action == "close_position")
+                targets = own.Where(p => p.Id == cmd.position_id).ToList();
+            else
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", $"unknown action '{cmd.action}'", 0, 0);
+                return;
+            }
+
+            if (cmd.action == "close_position" && targets.Count == 0)
+            {
+                Print($"[Dashboard] Close #{cmd.position_id}: not among this bot's open positions");
+                PostCommandResult(baseUrl, cmd.id, "failed", $"position {cmd.position_id} not found among this bot's open positions", 0, 0);
+                return;
+            }
+
+            int closed = 0;
+            var errors = new List<string>();
+            foreach (var pos in targets)
+            {
+                var result = CloseWithReason(pos, ManualCloseReason);
+                if (result != null && result.IsSuccessful) closed++;
+                else errors.Add($"#{pos.Id} {(result != null ? result.Error.ToString() : "no result")}");
+            }
+
+            string message = errors.Count == 0 ? $"closed {closed}" : $"closed {closed}, failed: {string.Join(", ", errors)}";
+            Print($"[Dashboard] {cmd.action}: {message}");
+            PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, closed, errors.Count);
+        }
+
+        /// <summary>Runs on the cBot thread. Sets SL/TP on one of this bot's open positions.</summary>
+        private void ExecuteSetLevelsCommand(string baseUrl, DashboardCommand cmd)
+        {
+            if (!cmd.position_id.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "missing position id", 0, 1);
+                return;
+            }
+            if (!cmd.sl_price.HasValue && !cmd.tp_price.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "no SL or TP price supplied", 0, 1);
+                return;
+            }
+            if ((cmd.sl_price.HasValue && cmd.sl_price.Value <= 0) ||
+                (cmd.tp_price.HasValue && cmd.tp_price.Value <= 0))
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "SL/TP prices must be positive", 0, 1);
+                return;
+            }
+
+            // This bot's own positions only: the server sends a position's commands to its owner
+            // alone, so who changed a position stays obvious.
+            var pos = Positions.FindAll(BotId, SymbolName).FirstOrDefault(p => p.Id == cmd.position_id.Value);
+            if (pos == null)
+            {
+                Print($"[Dashboard] SL/TP #{cmd.position_id}: not among this bot's open positions");
+                PostCommandResult(baseUrl, cmd.id, "failed",
+                    $"position {cmd.position_id} not found among this bot's open positions", 0, 1);
+                return;
+            }
+
+            // Checked on the live quote of this bot's symbol, which is the position's.
+            bool isBuy = pos.TradeType == TradeType.Buy;
+            string sideError = null;
+            if (cmd.sl_price.HasValue)
+            {
+                if (isBuy && cmd.sl_price.Value >= Symbol.Bid)
+                    sideError = $"SL {cmd.sl_price.Value} must be below bid {Symbol.Bid}";
+                else if (!isBuy && cmd.sl_price.Value <= Symbol.Ask)
+                    sideError = $"SL {cmd.sl_price.Value} must be above ask {Symbol.Ask}";
+            }
+            if (sideError == null && cmd.tp_price.HasValue)
+            {
+                if (isBuy && cmd.tp_price.Value <= Symbol.Bid)
+                    sideError = $"TP {cmd.tp_price.Value} must be above bid {Symbol.Bid}";
+                else if (!isBuy && cmd.tp_price.Value >= Symbol.Ask)
+                    sideError = $"TP {cmd.tp_price.Value} must be below ask {Symbol.Ask}";
+            }
+            if (sideError != null)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", sideError, 0, 1);
+                return;
+            }
+
+            var applied = new List<string>();
+            var errors = new List<string>();
+            if (cmd.sl_price.HasValue)
+            {
+                // A no-op Modify returns InvalidRequest at the broker, and the modal submits
+                // both prefilled fields even when the operator changed only one.
+                if (pos.StopLoss.HasValue && Math.Abs(pos.StopLoss.Value - cmd.sl_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var slResult = pos.ModifyStopLossPrice(cmd.sl_price.Value);
+                    if (slResult != null && slResult.IsSuccessful) applied.Add($"SL={cmd.sl_price.Value}");
+                    else errors.Add($"SL {(slResult != null ? slResult.Error.ToString() : "no result")}");
+                }
+            }
+            if (cmd.tp_price.HasValue)
+            {
+                if (pos.TakeProfit.HasValue && Math.Abs(pos.TakeProfit.Value - cmd.tp_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var tpResult = pos.ModifyTakeProfitPrice(cmd.tp_price.Value);
+                    if (tpResult != null && tpResult.IsSuccessful) applied.Add($"TP={cmd.tp_price.Value}");
+                    else errors.Add($"TP {(tpResult != null ? tpResult.Error.ToString() : "no result")}");
+                }
+            }
+
+            string message = errors.Count == 0
+                ? (applied.Count > 0 ? $"#{pos.Id} {string.Join(" ", applied)}" : $"#{pos.Id} unchanged")
+                : $"#{pos.Id} set {string.Join(" ", applied)}; failed: {string.Join(", ", errors)}";
+            Print($"[Dashboard] modify_sl_tp: {message}");
+            PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, 0, errors.Count == 0 ? 0 : 1);
+        }
+
+        private void PostCommandResult(string baseUrl, string commandId, string status, string message, int closed, int failed)
+        {
+            var http = _commandHttp;
+            if (http == null) return;
+            var json = JsonSerializer.Serialize(new { bot_id = BotId, status, message, closed, failed });
+            var url = $"{baseUrl}/api/cbot/commands/{Uri.EscapeDataString(commandId)}/result";
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await http.PostAsync(url, new StringContent(json, Encoding.UTF8, "application/json"));
+                }
+                catch (Exception ex)
+                {
+                    Print($"[Dashboard] Could not report command {commandId}: {ex.Message}");
+                }
+            });
+        }
+
+        /// <summary>True while the dashboard has paused this bot's new entries (logged once a minute).</summary>
+        private bool DashboardPauseBlocks(string what)
+        {
+            if (!_dashboardPaused) return false;
+            if ((DateTime.UtcNow - _lastPauseLogAt).TotalSeconds >= 60)
+            {
+                _lastPauseLogAt = DateTime.UtcNow;
+                Print($"[Dashboard] Paused from the dashboard: {what} skipped");
+            }
+            return true;
         }
 
         #endregion

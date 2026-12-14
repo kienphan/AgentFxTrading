@@ -144,6 +144,13 @@ def bot_config():
 
 
 @pytest.fixture
+def polling(bot_config):
+    """The test bot, polling as a running bot does every 2 s: only then does it get commands."""
+    _poll(bot_config)
+    return bot_config
+
+
+@pytest.fixture
 def cleanup_positions():
     yield
     conn = get_portfolio_manager()._get_conn()
@@ -173,7 +180,7 @@ def test_positions_payload_carries_the_row_and_ctrader_ids(cleanup_positions):
     assert row["ctrader_id"] == 900001
 
 
-def test_close_queues_a_close_for_that_bot(fake_docker, bot_config, cleanup_positions):
+def test_close_queues_a_close_for_that_bot(fake_docker, polling, cleanup_positions):
     row_id = _open_position(ctrader_id=900002)
     r = client.post(f"/api/positions/{row_id}/close")
     assert r.status_code == 200, r.text
@@ -183,7 +190,7 @@ def test_close_queues_a_close_for_that_bot(fake_docker, bot_config, cleanup_posi
                                         "position_id": 900002}]
 
 
-def test_close_twice_returns_the_same_command(fake_docker, bot_config, cleanup_positions):
+def test_close_twice_returns_the_same_command(fake_docker, polling, cleanup_positions):
     row_id = _open_position(ctrader_id=900003)
     first = client.post(f"/api/positions/{row_id}/close").json()["command_id"]
     assert client.post(f"/api/positions/{row_id}/close").json()["command_id"] == first
@@ -211,7 +218,58 @@ def test_close_position_handler_runs_off_the_event_loop():
     assert not inspect.iscoroutinefunction(dashboard_module.api_close_position)
 
 
-def test_levels_queue_a_modify_for_that_bot(fake_docker, bot_config, cleanup_positions):
+# --- only the owner runs a command ---------------------------------------------------------------
+# A command never goes to another bot on the account: who acted on a position must stay obvious.
+# When the owner cannot take it now, the dashboard says so at once and the operator uses cTrader.
+
+OTHER_BOT = "cbot-test-manual-xauusd-other"
+
+
+@pytest.fixture
+def other_bot():
+    """A second bot on the same symbol, polling: it must never receive the test bot's commands."""
+    pm = get_portfolio_manager()
+    pm.delete_cbot_config(OTHER_BOT)
+    assert pm.add_cbot_config(OTHER_BOT, "another bot",
+                              f'docker run -d --name {OTHER_BOT} img run /workspace/cBot/FlowRsiBot.algo '
+                              f'--symbol XAUUSD --BotId="{OTHER_BOT}"')
+    _poll(OTHER_BOT)
+    yield OTHER_BOT
+    pm.delete_cbot_config(OTHER_BOT)
+
+
+@pytest.mark.parametrize("route, payload", [("close", None), ("levels", {"sl_price": 1990.0})])
+def test_an_owner_that_is_not_polling_is_refused_at_once(fake_docker, bot_config, other_bot,
+                                                         cleanup_positions, route, payload):
+    """Still logging in, an .algo built before the command poll, or CommandPollMs=0: no 15 s wait,
+    and no other bot steps in."""
+    row_id = _open_position(ctrader_id=900030)
+    r = client.post(f"/api/positions/{row_id}/{route}", json=payload)
+    assert r.status_code == 409
+    message = r.json()["message"]
+    assert NAME in message and "not taking dashboard commands" in message and "cTrader" in message
+    assert _poll(NAME)["commands"] == [] and _poll(OTHER_BOT)["commands"] == []
+
+
+@pytest.mark.parametrize("route, payload", [("close", None), ("levels", {"sl_price": 1990.0})])
+def test_a_polling_owner_gets_the_command_not_another_bot(fake_docker, polling, other_bot,
+                                                          cleanup_positions, route, payload):
+    row_id = _open_position(ctrader_id=900031)
+    body = client.post(f"/api/positions/{row_id}/{route}", json=payload).json()
+    assert body["success"] is True and body["bot_id"] == NAME
+    assert len(_poll(NAME)["commands"]) == 1 and _poll(OTHER_BOT)["commands"] == []
+
+
+@pytest.mark.parametrize("route, payload", [("close", None), ("levels", {"sl_price": 1990.0})])
+def test_a_manual_position_is_refused(fake_docker, other_bot, cleanup_positions, route, payload):
+    """No bot owns it, so no bot is asked: it is closed or changed in cTrader."""
+    row_id = _open_position(ctrader_id=900032, bot_id="manual")
+    r = client.post(f"/api/positions/{row_id}/{route}", json=payload)
+    assert r.status_code == 409 and "Manual position" in r.json()["message"]
+    assert _poll(OTHER_BOT)["commands"] == []
+
+
+def test_levels_queue_a_modify_for_that_bot(fake_docker, polling, cleanup_positions):
     row_id = _open_position(ctrader_id=900020)
     r = client.post(f"/api/positions/{row_id}/levels", json={"sl_price": 1990.5, "tp_price": 2050.0})
     assert r.status_code == 200, r.text
@@ -221,7 +279,7 @@ def test_levels_queue_a_modify_for_that_bot(fake_docker, bot_config, cleanup_pos
                                         "position_id": 900020, "sl_price": 1990.5, "tp_price": 2050.0}]
 
 
-def test_levels_are_written_when_the_bot_reports_done(fake_docker, bot_config, cleanup_positions):
+def test_levels_are_written_when_the_bot_reports_done(fake_docker, polling, cleanup_positions):
     row_id = _open_position(ctrader_id=900021)
     pm = get_portfolio_manager()
     cache_key = "ctrader:900021"
@@ -249,7 +307,7 @@ def test_levels_are_written_when_the_bot_reports_done(fake_docker, bot_config, c
         pm._bot_positions_cache.pop(cache_key, None)
 
 
-def test_levels_can_set_only_one_side(fake_docker, bot_config, cleanup_positions):
+def test_levels_can_set_only_one_side(fake_docker, polling, cleanup_positions):
     row_id = _open_position(ctrader_id=900022)
     body = client.post(f"/api/positions/{row_id}/levels", json={"tp_price": 2050.0}).json()
     assert _poll(NAME)["commands"] == [{"id": body["command_id"], "action": "modify_sl_tp",
@@ -275,11 +333,11 @@ def test_levels_need_a_ctrader_id(fake_docker, bot_config, cleanup_positions):
     assert r.status_code == 409 and "cTrader" in r.json()["message"]
 
 
-def test_levels_are_refused_when_no_supported_bot_runs(fake_docker, bot_config, cleanup_positions):
+def test_levels_are_refused_when_the_container_is_down(fake_docker, bot_config, cleanup_positions):
     fake_docker.status = "exited"
     row_id = _open_position(ctrader_id=900024)
     r = client.post(f"/api/positions/{row_id}/levels", json={"sl_price": 1990.0})
-    assert r.status_code == 409 and "command-polling" in r.json()["message"]
+    assert r.status_code == 409 and "exited" in r.json()["message"] and "cTrader" in r.json()["message"]
     assert _poll(NAME)["commands"] == []
 
 

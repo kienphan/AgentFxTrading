@@ -38,6 +38,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using cAlgo.API;
 using cAlgo.API.Internals;
@@ -251,6 +252,11 @@ namespace cAlgo.Robots
         [Parameter("Reconcile Closed Deals (hours, 0=off)", Group = "Reporting", DefaultValue = 24, MinValue = 0, MaxValue = 168)]
         public int ReconcileClosedHours { get; set; }
 
+        // Dashboard commands (Close, Close & Stop, SL/TP, Pause): how often the bot asks the
+        // server for them. 0 turns them off.
+        [Parameter("Command Poll (ms, 0=off)", Group = "Reporting", DefaultValue = 2000, MinValue = 0)]
+        public int CommandPollMs { get; set; }
+
         #endregion
 
         #region State
@@ -346,6 +352,7 @@ namespace cAlgo.Robots
                 Print($"[RE2] Adopting positions labelled {string.Join(", ", _adoptedLabels)} as '{BotId}'");
 
             Positions.Closed += OnPositionClosed;
+            StartCommandPoll();
             _dailyBars = MarketData.GetBars(TimeFrame.Daily);
             SendAccountSync();
             ReconcileClosedDealsFromHistory();
@@ -379,6 +386,7 @@ namespace cAlgo.Robots
         protected override void OnStop()
         {
             _isStopped = true;
+            StopCommandPoll();
             Positions.Closed -= OnPositionClosed;
             Print($"[RE2] Stopped on {SymbolName}.");
             _httpClient?.Dispose();
@@ -477,6 +485,7 @@ namespace cAlgo.Robots
 
             if (ShowLogs)
                 Print($"[RE2] New session {date:yyyy-MM-dd} | {DailyContextDescription()}");
+            RestoreSessionState();
         }
 
         private string DailyContextDescription()
@@ -809,8 +818,13 @@ namespace cAlgo.Robots
             // side was pierced even when that attempt was refused by the trend filter.
             bool whipsawLong = RecentBreak(_brokenLowAt, now);
             bool whipsawShort = RecentBreak(_brokenHighAt, now);
+            bool firstBreak = (brokeLong && !_brokenHighAt.HasValue) || (brokeShort && !_brokenLowAt.HasValue);
             if (brokeLong) _brokenHighAt = now;
             if (brokeShort) _brokenLowAt = now;
+            // Kept for a restart: at a side's first break, then at most every 30 s while price
+            // stays beyond (a restart may see a break up to 30 s older: only a window notices).
+            if (firstBreak || (WhipsawWindowMinutes > 0 && (now - _lastSessionSaveAt).TotalSeconds >= 30))
+                SaveSessionState();
 
             RefreshTrend(price);
 
@@ -906,10 +920,13 @@ namespace cAlgo.Robots
                 ? $"{LongTag} {_sessionDate:yyyy-MM-dd}"
                 : $"{ShortTag} {_sessionDate:yyyy-MM-dd}";
 
+            if (DashboardPauseBlocks($"{side} entry")) return;
+
             var result = ExecuteMarketOrder(side, SymbolName, volume, BotId, slPips, tpPips, comment);
             if (result != null && result.IsSuccessful && result.Position != null)
             {
                 _tradesFired++;
+                SaveSessionState();
                 _initialSlPips[result.Position.Id] = slPips;
                 Print($"[RE2] Opened #{result.Position.Id} {side} {volume / Symbol.LotSize:F2} lots " +
                       $"{SymbolName} @ {result.Position.EntryPrice} | trigger {triggerLevel:F5} | " +
@@ -1258,6 +1275,7 @@ namespace cAlgo.Robots
                         reason = args.Reason.ToString();
 
                     if (args.Reason == PositionCloseReason.StopLoss) _blockedAfterStop = true;
+                    SaveSessionState();
 
                     Print($"[RE2] Closed #{position.Id} {position.TradeType} {position.Comment}: {reason}, " +
                           $"net {position.NetProfit:F2}");
@@ -1287,6 +1305,401 @@ namespace cAlgo.Robots
             }
             catch { }
             return null;
+        }
+
+        #endregion
+
+        #region Session state across restarts
+        // A restart (deploy, watchdog heal, crash) used to forget what the current session had
+        // already done: the bot could open a second trade in a session capped at one, re-enter
+        // after a stop, or forget a whipsaw break. On the first session it rolls into, the bot now counts the
+        // session's entries from the account (open positions plus history) and reloads its flags
+        // from a small state file. Live only: a backtest never reads or writes it. /root is
+        // mounted into every container, so the file outlives the container.
+
+        private const string SessionStateDir = "/root/ctrader_data/orb_state";
+        private bool _sessionStateRestored;
+        private DateTime _lastSessionSaveAt = DateTime.MinValue;
+
+        private class SessionStateDoc
+        {
+            public string SessionDate { get; set; }
+            public string SavedAt { get; set; }
+            public int TradesFired { get; set; }
+            public bool BlockedAfterStop { get; set; }
+            public string BrokenHighAt { get; set; }
+            public string BrokenLowAt { get; set; }
+        }
+
+        private string SessionStateFile()
+        {
+            var name = new StringBuilder();
+            foreach (char c in BotId + "_" + SymbolName)
+                name.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_');
+            return System.IO.Path.Combine(SessionStateDir, name + ".json");
+        }
+
+        private static DateTime? ParseSavedTime(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return null;
+            return DateTime.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime t) ? t : (DateTime?)null;
+        }
+
+        private static string FormatSavedTime(DateTime? value) =>
+            value.HasValue ? value.Value.ToString("o", CultureInfo.InvariantCulture) : null;
+
+        /// <summary>Called by RollOverSessionIfNeeded. The first session a process rolls into may
+        /// have started before the process did; every later one starts while it runs.</summary>
+        private void RestoreSessionState()
+        {
+            if (_sessionStateRestored) return;
+            _sessionStateRestored = true;
+            if (RunningMode != RunningMode.RealTime) return;
+
+            try
+            {
+                // This session's entries: own positions opened since the session open, still open
+                // or closed (a partial close leaves several history rows for one position).
+                DateTime open = SessionOpenUtc(_sessionDate);
+                var openIds = new HashSet<int>();
+                foreach (var p in MyPositions())
+                    if (p.EntryTime >= open) openIds.Add(p.Id);
+                var closedIds = new HashSet<int>();
+                DateTime lastClose = DateTime.MinValue;
+                foreach (var deal in History)
+                {
+                    if (deal.EntryTime < open || !ManagesLabel(deal.Label)) continue;
+                    if (!string.Equals(deal.SymbolName, SymbolName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (openIds.Contains(deal.PositionId)) continue;
+                    closedIds.Add(deal.PositionId);
+                    if (deal.ClosingTime > lastClose) lastClose = deal.ClosingTime;
+                }
+
+                SessionStateDoc saved = null;
+                string path = SessionStateFile();
+                if (System.IO.File.Exists(path))
+                {
+                    var doc = JsonSerializer.Deserialize<SessionStateDoc>(System.IO.File.ReadAllText(path));
+                    if (doc != null && doc.SessionDate == _sessionDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
+                        saved = doc;
+                }
+
+                _tradesFired = Math.Max(openIds.Count + closedIds.Count, saved?.TradesFired ?? 0);
+                // A close the file does not know of (it happened while the bot was down, or there
+                // is no file) cannot be told from a stop: it counts as one, so a restart never
+                // allows a re-entry the uninterrupted bot would have refused.
+                DateTime? savedAt = ParseSavedTime(saved?.SavedAt);
+                bool unseenClose = closedIds.Count > 0 && (!savedAt.HasValue || lastClose > savedAt.Value);
+                _blockedAfterStop = (saved?.BlockedAfterStop ?? false) || unseenClose;
+                // The whipsaw memory as last saved: a break while the bot was down is not known.
+                _brokenHighAt = ParseSavedTime(saved?.BrokenHighAt);
+                _brokenLowAt = ParseSavedTime(saved?.BrokenLowAt);
+                Print($"[RE2] Session {_sessionDate:yyyy-MM-dd} restored: {_tradesFired} entr{(_tradesFired == 1 ? "y" : "ies")}, " +
+                      $"blocked after stop {_blockedAfterStop}, OR_high broken {FormatSavedTime(_brokenHighAt) ?? "no"}, OR_low broken {FormatSavedTime(_brokenLowAt) ?? "no"} ({(saved != null ? "state file + history" : "history only")})");
+            }
+            catch (Exception ex)
+            {
+                Print($"[RE2] Session state not restored: {ex.Message}");
+            }
+        }
+
+        private void SaveSessionState()
+        {
+            if (RunningMode != RunningMode.RealTime || _sessionDate == DateTime.MinValue) return;
+            try
+            {
+                var doc = new SessionStateDoc
+                {
+                    SessionDate = _sessionDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    SavedAt = FormatSavedTime(Server.Time),
+                    TradesFired = _tradesFired,
+                    BlockedAfterStop = _blockedAfterStop,
+                    BrokenHighAt = FormatSavedTime(_brokenHighAt),
+                    BrokenLowAt = FormatSavedTime(_brokenLowAt),
+                };
+                string path = SessionStateFile();
+                System.IO.Directory.CreateDirectory(SessionStateDir);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, JsonSerializer.Serialize(doc));
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                System.IO.File.Move(tmp, path);
+                _lastSessionSaveAt = Server.Time;
+            }
+            catch (Exception ex)
+            {
+                Print($"[RE2] Session state not saved: {ex.Message}");
+            }
+        }
+
+        #endregion
+
+        #region Dashboard commands (/api/cbot/commands)
+        // The dashboard can close this bot's positions (Close, Close & Stop), set SL/TP on an
+        // open position and pause its new entries (Pause). The server cannot reach a cBot, so the
+        // bot asks every CommandPollMs; the reply carries the pause flag and any pending commands.
+        // A command not picked up within 15 s expires on the server and is never handed out, so a
+        // bot that restarts later cannot act on a stale close. Ids already run are skipped.
+
+        private const string ManualCloseReason = "Manual close (dashboard)";
+
+        private class DashboardCommand
+        {
+            public string id { get; set; }
+            public string action { get; set; }
+            public long? position_id { get; set; }
+            public double? sl_price { get; set; }
+            public double? tp_price { get; set; }
+        }
+
+        private class DashboardCommandPoll
+        {
+            public bool paused { get; set; }
+            public List<DashboardCommand> commands { get; set; }
+        }
+
+        private CancellationTokenSource _commandPollCts;
+        private HttpClient _commandHttp;
+        private volatile bool _dashboardPaused;
+        private readonly HashSet<string> _handledCommandIds = new HashSet<string>();
+        private DateTime _lastCommandPollErrorAt = DateTime.MinValue;
+        private DateTime _lastPauseLogAt = DateTime.MinValue;
+
+        private void StartCommandPoll()
+        {
+            if (RunningMode != RunningMode.RealTime || CommandPollMs <= 0) return;
+            var baseUrl = BuildCommandBaseUrl();
+            if (baseUrl == null) return;
+
+            _commandHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            _commandPollCts = new CancellationTokenSource();
+            var token = _commandPollCts.Token;
+            var http = _commandHttp;
+            var pollUrl = $"{baseUrl}/api/cbot/commands?bot_id={Uri.EscapeDataString(BotId)}";
+            Task.Run(() => CommandPollLoopAsync(http, baseUrl, pollUrl, token), token);
+            Print($"[Dashboard] Polling {pollUrl} every {CommandPollMs} ms");
+        }
+
+        private void StopCommandPoll()
+        {
+            try { _commandPollCts?.Cancel(); } catch { }
+            _commandPollCts = null;
+        }
+
+        private string BuildCommandBaseUrl()
+        {
+            var baseUrl = ApiUrl;
+            if (string.IsNullOrWhiteSpace(baseUrl)) return null;
+
+            baseUrl = baseUrl.Trim().Trim('"', '\'', '“', '”', '‘', '’', '`');
+            const string tradePath = "/trade";
+            if (baseUrl.EndsWith(tradePath)) baseUrl = baseUrl.Substring(0, baseUrl.Length - tradePath.Length);
+            baseUrl = baseUrl.TrimEnd('/');
+            return baseUrl.StartsWith("http://") || baseUrl.StartsWith("https://") ? baseUrl : null;
+        }
+
+        private async Task CommandPollLoopAsync(HttpClient http, string baseUrl, string pollUrl, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    var response = await http.GetAsync(pollUrl, token);
+                    response.EnsureSuccessStatusCode();
+                    var body = await response.Content.ReadAsStringAsync();
+                    var poll = JsonSerializer.Deserialize<DashboardCommandPoll>(body);
+                    if (poll != null)
+                    {
+                        _dashboardPaused = poll.paused;
+                        foreach (var cmd in poll.commands ?? new List<DashboardCommand>())
+                        {
+                            if (cmd == null || string.IsNullOrEmpty(cmd.id)) continue;
+                            bool isNew;
+                            lock (_handledCommandIds) { isNew = _handledCommandIds.Add(cmd.id); }
+                            if (!isNew) continue;
+                            var command = cmd;
+                            BeginInvokeOnMainThread(() => ExecuteDashboardCommand(baseUrl, command));
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    // Keep the last known pause flag; say so at most once a minute.
+                    if ((DateTime.UtcNow - _lastCommandPollErrorAt).TotalSeconds >= 60)
+                    {
+                        _lastCommandPollErrorAt = DateTime.UtcNow;
+                        Print($"[Dashboard] Command poll failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+
+                try { await Task.Delay(CommandPollMs, token); } catch { break; }
+            }
+            try { http.Dispose(); } catch { }
+        }
+
+        /// <summary>Runs on the cBot thread. Closes this bot's positions or sets SL/TP on one of them.</summary>
+        private void ExecuteDashboardCommand(string baseUrl, DashboardCommand cmd)
+        {
+            if (cmd.action == "modify_sl_tp")
+            {
+                ExecuteSetLevelsCommand(baseUrl, cmd);
+                return;
+            }
+            var own = MyPositions();
+            List<Position> targets;
+            if (cmd.action == "close_all")
+                targets = own.ToList();
+            else if (cmd.action == "close_position")
+                targets = own.Where(p => p.Id == cmd.position_id).ToList();
+            else
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", $"unknown action '{cmd.action}'", 0, 0);
+                return;
+            }
+
+            if (cmd.action == "close_position" && targets.Count == 0)
+            {
+                Print($"[Dashboard] Close #{cmd.position_id}: not among this bot's open positions");
+                PostCommandResult(baseUrl, cmd.id, "failed", $"position {cmd.position_id} not found among this bot's open positions", 0, 0);
+                return;
+            }
+
+            int closed = 0;
+            var errors = new List<string>();
+            foreach (var pos in targets)
+            {
+                var result = CloseWithReason(pos, ManualCloseReason);
+                if (result != null && result.IsSuccessful) closed++;
+                else errors.Add($"#{pos.Id} {(result != null ? result.Error.ToString() : "no result")}");
+            }
+
+            string message = errors.Count == 0 ? $"closed {closed}" : $"closed {closed}, failed: {string.Join(", ", errors)}";
+            Print($"[Dashboard] {cmd.action}: {message}");
+            PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, closed, errors.Count);
+        }
+
+        /// <summary>Runs on the cBot thread. Sets SL/TP on one of this bot's open positions.</summary>
+        private void ExecuteSetLevelsCommand(string baseUrl, DashboardCommand cmd)
+        {
+            if (!cmd.position_id.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "missing position id", 0, 1);
+                return;
+            }
+            if (!cmd.sl_price.HasValue && !cmd.tp_price.HasValue)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "no SL or TP price supplied", 0, 1);
+                return;
+            }
+            if ((cmd.sl_price.HasValue && cmd.sl_price.Value <= 0) ||
+                (cmd.tp_price.HasValue && cmd.tp_price.Value <= 0))
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", "SL/TP prices must be positive", 0, 1);
+                return;
+            }
+
+            // This bot's own positions only: the server sends a position's commands to its owner
+            // alone, so who changed a position stays obvious.
+            var pos = MyPositions().FirstOrDefault(p => p.Id == cmd.position_id.Value);
+            if (pos == null)
+            {
+                Print($"[Dashboard] SL/TP #{cmd.position_id}: not among this bot's open positions");
+                PostCommandResult(baseUrl, cmd.id, "failed",
+                    $"position {cmd.position_id} not found among this bot's open positions", 0, 1);
+                return;
+            }
+
+            // Checked on the live quote of this bot's symbol, which is the position's.
+            bool isBuy = pos.TradeType == TradeType.Buy;
+            string sideError = null;
+            if (cmd.sl_price.HasValue)
+            {
+                if (isBuy && cmd.sl_price.Value >= Symbol.Bid)
+                    sideError = $"SL {cmd.sl_price.Value} must be below bid {Symbol.Bid}";
+                else if (!isBuy && cmd.sl_price.Value <= Symbol.Ask)
+                    sideError = $"SL {cmd.sl_price.Value} must be above ask {Symbol.Ask}";
+            }
+            if (sideError == null && cmd.tp_price.HasValue)
+            {
+                if (isBuy && cmd.tp_price.Value <= Symbol.Bid)
+                    sideError = $"TP {cmd.tp_price.Value} must be above bid {Symbol.Bid}";
+                else if (!isBuy && cmd.tp_price.Value >= Symbol.Ask)
+                    sideError = $"TP {cmd.tp_price.Value} must be below ask {Symbol.Ask}";
+            }
+            if (sideError != null)
+            {
+                PostCommandResult(baseUrl, cmd.id, "failed", sideError, 0, 1);
+                return;
+            }
+
+            var applied = new List<string>();
+            var errors = new List<string>();
+            if (cmd.sl_price.HasValue)
+            {
+                // A no-op Modify returns InvalidRequest at the broker, and the modal submits
+                // both prefilled fields even when the operator changed only one.
+                if (pos.StopLoss.HasValue && Math.Abs(pos.StopLoss.Value - cmd.sl_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var slResult = pos.ModifyStopLossPrice(cmd.sl_price.Value);
+                    if (slResult != null && slResult.IsSuccessful) applied.Add($"SL={cmd.sl_price.Value}");
+                    else errors.Add($"SL {(slResult != null ? slResult.Error.ToString() : "no result")}");
+                }
+            }
+            if (cmd.tp_price.HasValue)
+            {
+                if (pos.TakeProfit.HasValue && Math.Abs(pos.TakeProfit.Value - cmd.tp_price.Value) < 1e-9)
+                {
+                    // already at this price
+                }
+                else
+                {
+                    var tpResult = pos.ModifyTakeProfitPrice(cmd.tp_price.Value);
+                    if (tpResult != null && tpResult.IsSuccessful) applied.Add($"TP={cmd.tp_price.Value}");
+                    else errors.Add($"TP {(tpResult != null ? tpResult.Error.ToString() : "no result")}");
+                }
+            }
+
+            string message = errors.Count == 0
+                ? (applied.Count > 0 ? $"#{pos.Id} {string.Join(" ", applied)}" : $"#{pos.Id} unchanged")
+                : $"#{pos.Id} set {string.Join(" ", applied)}; failed: {string.Join(", ", errors)}";
+            Print($"[Dashboard] modify_sl_tp: {message}");
+            PostCommandResult(baseUrl, cmd.id, errors.Count == 0 ? "done" : "failed", message, 0, errors.Count == 0 ? 0 : 1);
+        }
+
+        private void PostCommandResult(string baseUrl, string commandId, string status, string message, int closed, int failed)
+        {
+            var http = _commandHttp;
+            if (http == null) return;
+            var json = JsonSerializer.Serialize(new { bot_id = BotId, status, message, closed, failed });
+            var url = $"{baseUrl}/api/cbot/commands/{Uri.EscapeDataString(commandId)}/result";
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await http.PostAsync(url, new StringContent(json, Encoding.UTF8, "application/json"));
+                }
+                catch (Exception ex)
+                {
+                    Print($"[Dashboard] Could not report command {commandId}: {ex.Message}");
+                }
+            });
+        }
+
+        /// <summary>True while the dashboard has paused this bot's new entries (logged once a minute).</summary>
+        private bool DashboardPauseBlocks(string what)
+        {
+            if (!_dashboardPaused) return false;
+            if ((DateTime.UtcNow - _lastPauseLogAt).TotalSeconds >= 60)
+            {
+                _lastPauseLogAt = DateTime.UtcNow;
+                Print($"[Dashboard] Paused from the dashboard: {what} skipped");
+            }
+            return true;
         }
 
         #endregion

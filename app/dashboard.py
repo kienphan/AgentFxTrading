@@ -1409,37 +1409,35 @@ def _config_for_bot(pm, bot_id: str) -> Optional[Dict]:
     return next((cfg for cfg in pm.get_cbot_configs() if bot_id_for_config(cfg) == bot_id), None)
 
 
-# A cBot reaches the dashboard only through its 2 s command poll. These are the builds that
-# implement modify_sl_tp; an older .algo answers "unknown action" instead.
-COMMAND_EXECUTOR_ALGOS = ("AiAgentBot.algo", "AsianRangeJudasSweepBot.algo", "FlowRsiBot.algo", "HolyBot.algo")
-_ACCOUNT_FLAG_RE = re.compile(r'--account(?:=|\s+)"?(\d+)')
-_SYMBOL_FLAG_RE = re.compile(r'--symbol(?:=|\s+)"?([A-Za-z0-9]+)')
+def _polls_now(bot_id: str) -> bool:
+    """Whether the bot asked for its commands within the last POLL_STALE_S."""
+    age = command_queue.seconds_since_poll(bot_id)
+    return age is not None and age <= bot_commands.POLL_STALE_S
 
 
-def _config_account_number(cfg: Dict) -> Optional[str]:
-    m = _ACCOUNT_FLAG_RE.search(cfg.get("run_command") or "")
-    return m.group(1) if m else None
+def _command_owner(pm, pos: Dict, what: str):
+    """The bot that owns the position, if it can take a dashboard command now: (bot_id, None),
+    otherwise (None, why not) so the operator does it in cTrader instead.
 
-
-def _config_symbol(cfg: Dict) -> Optional[str]:
-    m = _SYMBOL_FLAG_RE.search(cfg.get("run_command") or "")
-    return m.group(1).upper() if m else None
-
-
-def _supports_level_commands(cfg: Dict) -> bool:
-    command = cfg.get("run_command") or ""
-    return any(algo in command for algo in COMMAND_EXECUTOR_ALGOS)
-
-
-def _position_account_number(account_id: Optional[str]) -> Optional[str]:
-    """The broker account number behind a positions.account_id ('live-6094347' -> '6094347')."""
-    if not account_id:
-        return None
-    for acc in get_account_registry().list_accounts(include_unconfigured=True):
-        if acc.get("account_id") == account_id and acc.get("account_number"):
-            return str(acc["account_number"])
-    tail = str(account_id).rsplit("-", 1)[-1]
-    return tail if tail.isdigit() else None
+    A command (Close, SL/TP) goes to the owner only, never to another bot on the account: who
+    acted on a position must stay obvious. A manual position has no owner. The owner must be
+    polling now (every 2 s): a container that is still logging in, runs an .algo built before
+    the command poll or has CommandPollMs=0 is refused at once instead of letting the command
+    expire after 15 s. `what` ("close the position", "set the levels") ends the message.
+    """
+    if pos.get("bot_id") == "manual":
+        return None, f"Manual position: no bot owns it; {what} in cTrader"
+    owner = _config_for_bot(pm, pos["bot_id"])
+    if owner is not None:
+        status = docker_manager.get_container_status(owner["name"]).get("status")
+        if status != "running":
+            return None, f"Container {owner['name']} is {status}; {what} in cTrader"
+    bot_id = bot_id_for_config(owner) if owner is not None else pos["bot_id"]
+    if not _polls_now(bot_id):
+        return None, (f"{bot_id} is not taking dashboard commands (no poll in the last "
+                      f"{bot_commands.POLL_STALE_S:.0f} s: still logging in, an .algo built before the "
+                      f"command poll, or CommandPollMs=0); {what} in cTrader")
+    return bot_id, None
 
 
 def _reflect_levels_in_cache(pm, cmd) -> None:
@@ -1463,36 +1461,6 @@ def _reflect_levels_in_cache(pm, cmd) -> None:
                 report["tp_price"] = cmd.tp_price
 
 
-def _level_executor(pm, pos: Dict) -> Optional[Dict]:
-    """A running, command-polling bot on the position's account that can set its SL/TP.
-
-    cTrader exposes every open position to every full-access cBot on the account, so a bot that
-    is not the position's owner can apply the levels when the owner predates command polling
-    (OrbRE2Bot, OrbBot, OrderFlowBot, ...). The owning bot is preferred.
-    """
-    def running(cfg: Dict) -> bool:
-        return docker_manager.get_container_status(cfg["name"]).get("status") == "running"
-
-    own = None if pos.get("bot_id") == "manual" else _config_for_bot(pm, pos["bot_id"])
-    if own and _supports_level_commands(own) and running(own):
-        return own
-
-    candidates = [cfg for cfg in pm.get_cbot_configs()
-                  if _supports_level_commands(cfg) and running(cfg)]
-    account_number = _position_account_number(pos.get("account_id"))
-    if account_number is not None:
-        pool = [cfg for cfg in candidates if _config_account_number(cfg) == account_number]
-    else:
-        pool = candidates
-    if not pool:
-        return None
-    # A bot on the same symbol can validate the levels against its own live quote; a proxy on
-    # another symbol leaves that to the broker.
-    symbol = (pos.get("symbol") or "").upper()
-    same_symbol = [cfg for cfg in pool if _config_symbol(cfg) == symbol]
-    return (same_symbol or pool)[0]
-
-
 @router.post("/api/positions/{position_id}/close")
 def api_close_position(position_id: int):
     """Ask the position's bot to close it at market (Close button in Active Positions)."""
@@ -1502,25 +1470,13 @@ def api_close_position(position_id: int):
         return _error(404, "Position not found or already closed")
     if pos.get("ctrader_id") is None:
         return _error(409, "This position has no cTrader id recorded; close it in cTrader")
-    target_bot = pos["bot_id"]
-    if target_bot == "manual":
-        configs = pm.get_cbot_configs()
-        running = [cfg for cfg in configs if docker_manager.get_container_status(cfg["name"]).get("status") == "running"]
-        matching = next((cfg for cfg in running if pos.get("symbol", "").lower() in cfg["name"].lower()), None)
-        chosen = matching or (running[0] if running else None)
-        if not chosen:
-            return _error(409, "No active cBot container running to execute close; close it in cTrader")
-        target_bot = bot_id_for_config(chosen)
-    else:
-        cfg = _config_for_bot(pm, pos["bot_id"])
-        if cfg:
-            status = docker_manager.get_container_status(cfg["name"]).get("status")
-            if status != "running":
-                return _error(409, f"Container {cfg['name']} is {status}; close the position in cTrader")
+    target_bot, why_not = _command_owner(pm, pos, "close the position")
+    if target_bot is None:
+        return _error(409, why_not)
     cmd = command_queue.enqueue(target_bot, "close_position", int(pos["ctrader_id"]))
     logger.warning(f"[MANUAL] Close requested from the dashboard: {pos['side']} {pos['symbol']} "
-                   f"{pos['volume']}L #{pos['ctrader_id']} of {pos['bot_id']} (command {cmd.id[:8]})")
-    return {"success": True, "command_id": cmd.id, "status": cmd.status}
+                   f"{pos['volume']}L #{pos['ctrader_id']} of {target_bot} (command {cmd.id[:8]})")
+    return {"success": True, "command_id": cmd.id, "status": cmd.status, "bot_id": target_bot}
 
 
 class PositionLevelsRequest(BaseModel):
@@ -1530,11 +1486,12 @@ class PositionLevelsRequest(BaseModel):
 
 @router.post("/api/positions/{position_id}/levels")
 def api_set_position_levels(position_id: int, req: PositionLevelsRequest):
-    """Set SL and/or TP of one open position through a command-polling cBot.
+    """Set SL and/or TP of one open position through the bot that owns it.
 
     The bot applies the prices at the broker and reports back; the dashboard polls the command
     id. A null side is left untouched (the modal always shows the current level). The cBot's own
-    break-even/trailing may move the stop again after this.
+    break-even/trailing may move the stop again after this. No other bot stands in for an owner
+    that cannot take the command: the operator sets the levels in cTrader (see _command_owner).
     """
     pm = get_portfolio_manager()
     pos = pm.get_open_position(position_id)
@@ -1548,17 +1505,15 @@ def api_set_position_levels(position_id: int, req: PositionLevelsRequest):
         if value is not None and (not math.isfinite(value) or value <= 0):
             return _error(422, f"{name} must be a positive finite price")
 
-    cfg = _level_executor(pm, pos)
-    if not cfg:
-        return _error(409, "No command-polling bot is running on this position's account; "
-                           "start one of TMS+ORB, Judas, FlowRSI or HolyBot, or set the levels in cTrader")
-    target_bot = bot_id_for_config(cfg)
+    target_bot, why_not = _command_owner(pm, pos, "set the levels")
+    if target_bot is None:
+        return _error(409, why_not)
     cmd = command_queue.enqueue(target_bot, "modify_sl_tp", int(pos["ctrader_id"]),
                                 sl_price=req.sl_price, tp_price=req.tp_price,
                                 row_id=int(pos["id"]))
     logger.warning(f"[MANUAL] SL/TP requested from the dashboard: {pos['side']} {pos['symbol']} "
-                   f"#{pos['ctrader_id']} of {pos['bot_id']} -> SL={req.sl_price} TP={req.tp_price} "
-                   f"via {target_bot} (command {cmd.id[:8]})")
+                   f"#{pos['ctrader_id']} of {target_bot} -> SL={req.sl_price} TP={req.tp_price} "
+                   f"(command {cmd.id[:8]})")
     return {"success": True, "command_id": cmd.id, "status": cmd.status, "bot_id": target_bot}
 
 

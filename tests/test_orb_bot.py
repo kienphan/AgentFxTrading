@@ -84,7 +84,8 @@ def test_an_unbuilt_orb_algo_is_reported_as_such(homes):
 
 def test_locked_params_switch_the_reporting_endpoints_off():
     assert bc.locked_params("orb", 11) == {"BotId": "bt-11", "AccountLabel": "backtest",
-                                           "ApiUrl": bc.DISABLED_URL, "AiReportUrl": bc.DISABLED_URL}
+                                           "ApiUrl": bc.DISABLED_URL, "AiReportUrl": bc.DISABLED_URL,
+                                           "CommandPollMs": "0"}
 
 
 def test_the_backtest_spec_runs_an_m15_gold_chart_on_bridge_network(homes):
@@ -220,8 +221,10 @@ def test_a_minimum_lot_over_the_dollar_cap_refuses_the_entry():
 # --- purity and reporting -----------------------------------------------------------------
 
 def test_the_bot_is_pure_rules_with_no_ai_or_news_layer():
+    # The dashboard command poll (Pause, Close, Close & Stop, SL/TP) is not an AI layer: it only
+    # runs live (tests/test_cbot_command_poll.py) and a backtest locks it off.
     for forbidden in ("UseAiGateMode", "AiTelemetryUrl", "EnableNewsFilter", "TelegramBotToken",
-                      "CommandPollMs", "OpenAiApiKey"):
+                      "OpenAiApiKey"):
         assert forbidden not in SOURCE
 
 
