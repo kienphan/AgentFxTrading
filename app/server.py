@@ -2669,15 +2669,16 @@ async def handle_telemetry_tick(request: dict):
         # Equity is account-level, so it covers manual positions on symbols no bot charts
         # (BTCUSD over the weekend). Send it with the tick instead of waiting for the next
         # summary broadcast, and carry the scope totals the account selector can display.
-        scope_totals = registry.get_equity_totals()
+        scope_money = registry.get_scope_money()
         try:
             await broadcast_tick(symbol=symbol, bid=bid, ask=ask, account_id=account_id,
                                  bot_id=bot_id, pnl=pnl, pips=pips, levels=levels,
                                  balance=balance if balance > 0 else None,
                                  equity=equity if equity > 0 else None,
                                  account_type=account_type,
-                                 scope_balance={k: v["balance"] for k, v in scope_totals.items()},
-                                 scope_equity={k: v["equity"] for k, v in scope_totals.items()})
+                                 scope_balance={k: sum(m["balance"] for m in v) for k, v in scope_money.items()},
+                                 scope_equity={k: sum(m["equity"] for m in v) for k, v in scope_money.items()},
+                                 scope_money=scope_money)
         except Exception:
             pass
             

@@ -54,7 +54,7 @@ def test_bot_badge_escapes_the_bot_id():
 
 
 RENDERERS = [
-    "escapeHtml", "formatMoney", "pnlClass", "accountBadge", "sideChip", "pnlCellHtml",
+    "escapeHtml", "formatMoney", "renderMoneyKpi", "pnlClass", "accountBadge", "sideChip", "pnlCellHtml",
     "sltpLineHtml", "sltpCellHtml", "tradeTimesHtml", "closeReasonHtml", "botBadge", "closeButtonHtml",
     "levelsButtonHtml",
     "updateDashboard", "updateTradeHistory", "renderAiDecisionsFeed",

@@ -143,15 +143,27 @@
                     </div>
                 </div>
 
+                {# A money KPI: one figure, or one line per currency when the scope's accounts are in
+                   different currencies (summary.money_by_currency) and cannot be added up.
+                   renderMoneyKpi in the script redraws it the same way. #}
+                {% macro money_kpi(id, value, key, signed=false, mono=false) %}
+                {% set lines = summary.money_by_currency %}
+                {% if lines and lines|length > 1 %}
+                <div id="{{ id }}" class="kpi-value kpi-value--split{% if mono %} kpi-value--mono{% endif %}">{% for m in lines %}<span class="kpi-ccy-line{% if signed %} {% if m[key] >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}{% endif %}">{{ m[key]|money(m.currency, signed=signed) }}</span>{% endfor %}</div>
+                {% else %}
+                <div id="{{ id }}" class="kpi-value{% if mono %} kpi-value--mono{% endif %}{% if signed %} {% if value >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}{% endif %}">{{ value|money(currency, signed=signed) }}</div>
+                {% endif %}
+                {% endmacro %}
+
                 <!-- KPI Metrics Cards (Strict 1 Row) -->
                 <div class="kpi-grid">
                     <div id="account-balance-card" class="kpi-card">
                         <div class="kpi-label">Balance</div>
-                        <div id="account-balance" class="kpi-value kpi-value--mono">{{ summary.account_balance|money(currency) }}</div>
+                        {{ money_kpi('account-balance', summary.account_balance or 0, 'balance', mono=true) }}
                     </div>
                     <div id="account-equity-card" class="kpi-card">
                         <div class="kpi-label">Equity</div>
-                        <div id="account-equity" class="kpi-value kpi-value--mono">{{ summary.account_equity|money(currency) }}</div>
+                        {{ money_kpi('account-equity', summary.account_equity or 0, 'equity', mono=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Open Pos</div>
@@ -159,11 +171,11 @@
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label" title="Ngày chốt sổ theo giờ server cTrader (UTC)">Daily P&amp;L (UTC)</div>
-                        <div id="daily-pnl" class="kpi-value {% if summary.daily_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{{ summary.daily_pnl|money(currency, signed=true) }}</div>
+                        {{ money_kpi('daily-pnl', summary.daily_pnl, 'daily_pnl', signed=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Total P&amp;L</div>
-                        <div id="total-pnl" class="kpi-value {% if summary.total_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{{ summary.total_pnl|money(currency, signed=true) }}</div>
+                        {{ money_kpi('total-pnl', summary.total_pnl, 'total_pnl', signed=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Win Rate</div>
@@ -1824,6 +1836,25 @@
             displayCurrency = ccy;
             document.querySelectorAll('.ccy-code').forEach(el => { el.textContent = ccy || 'Net'; });
         }
+        // A money KPI card: one figure in the scope's currency, or, when the scope's accounts are
+        // in different currencies (`lines` has an entry per currency), one line per currency:
+        // adding yen to dollars gives a number in no unit. opts.signed colours and signs P&L.
+        // Mirrors the money_kpi macro, which renders the first paint.
+        function renderMoneyKpi(el, value, lines, key, opts) {
+            if (!el) return;
+            const signed = !!(opts && opts.signed);
+            const mono = el.classList.contains('kpi-value--mono') ? ' kpi-value--mono' : '';
+            if (Array.isArray(lines) && lines.length > 1) {
+                el.className = `kpi-value kpi-value--split${mono}`;
+                el.innerHTML = lines.map(m => {
+                    const v = Number(m[key]) || 0;
+                    return `<span class="kpi-ccy-line${signed ? ' ' + pnlClass(v) : ''}">${escapeHtml(formatMoney(v, {currency: m.currency, signed}))}</span>`;
+                }).join('');
+                return;
+            }
+            el.className = `kpi-value${mono}${signed ? ' ' + pnlClass(value) : ''}`;
+            el.textContent = formatMoney(value, {signed});
+        }
         function pnlClass(v){return Number(v)>=0?'kpi-value--profit':'kpi-value--loss'}
         function accountBadge(t){return t==='live'?'<span class="badge badge--live"><span class="badge-dot"></span>LIVE</span>':'<span class="badge badge--demo"><span class="badge-dot"></span>DEMO</span>'}
         function sideChip(s){const c=s==='BUY'?'side-chip--buy':'side-chip--sell';return `<span class="side-chip ${c}">${escapeHtml(s)}</span>`}
@@ -2187,19 +2218,19 @@
             // Account equity/balance ride on the tick: a manual position can move them with no
             // trade event, and the KPI card must not wait for the next full summary broadcast.
             if (tick.equity !== undefined && tick.equity !== null) {
-                let eq = null, bal = null;
+                let eq = null, bal = null, lines = null;
                 if (tick.account_id && tick.account_id === selectedAccountId) {
                     eq = tick.equity;
                     bal = tick.balance;
                 } else if (tick.scope_equity && tick.scope_equity[selectedAccountId] !== undefined) {
                     eq = tick.scope_equity[selectedAccountId];
                     bal = tick.scope_balance ? tick.scope_balance[selectedAccountId] : null;
+                    lines = tick.scope_money ? tick.scope_money[selectedAccountId] : null;
                 }
                 if (eq !== null && eq !== undefined) {
-                    const eC = document.getElementById('account-equity');
-                    if (eC) eC.textContent = formatMoney(eq);
-                    const bC = document.getElementById('account-balance');
-                    if (bC && bal !== null && bal !== undefined) bC.textContent = formatMoney(bal);
+                    renderMoneyKpi(document.getElementById('account-equity'), eq, lines, 'equity');
+                    if (bal !== null && bal !== undefined)
+                        renderMoneyKpi(document.getElementById('account-balance'), bal, lines, 'balance');
                 }
             }
             if (typeof onLiveTickForTradingView === 'function') {
@@ -2289,8 +2320,8 @@
                 if (typeof updateTvModalPositionStrip === 'function') updateTvModalPositionStrip();
             }
             document.getElementById('open-positions').textContent=summary.open_positions;
-            const dEl=document.getElementById('daily-pnl');dEl.textContent=formatMoney(summary.daily_pnl);dEl.className=`kpi-value ${pnlClass(summary.daily_pnl)}`;
-            const tEl=document.getElementById('total-pnl');tEl.textContent=formatMoney(summary.total_pnl);tEl.className=`kpi-value ${pnlClass(summary.total_pnl)}`;
+            renderMoneyKpi(document.getElementById('daily-pnl'), summary.daily_pnl, summary.money_by_currency, 'daily_pnl', {signed: true});
+            renderMoneyKpi(document.getElementById('total-pnl'), summary.total_pnl, summary.money_by_currency, 'total_pnl', {signed: true});
             document.getElementById('win-rate').textContent=`${summary.win_rate}%`;
             const pfEl=document.getElementById('profit-factor');
             if(pfEl){
@@ -2307,9 +2338,8 @@
             document.getElementById('last-updated').textContent=new Date().toLocaleTimeString();
             const isMultiAcc = (selectedAccountId === 'demo' || selectedAccountId === 'live' || selectedAccountId === 'all');
             document.querySelectorAll('.col-account').forEach(el => { isMultiAcc ? el.classList.remove('hidden') : el.classList.add('hidden') });
-            const bC=document.getElementById('account-balance'),eC=document.getElementById('account-equity');
-            if(bC)bC.textContent=formatMoney(summary.account_balance||0);
-            if(eC)eC.textContent=formatMoney(summary.account_equity||0);
+            renderMoneyKpi(document.getElementById('account-balance'), summary.account_balance||0, summary.money_by_currency, 'balance');
+            renderMoneyKpi(document.getElementById('account-equity'), summary.account_equity||0, summary.money_by_currency, 'equity');
             
             const posCountEl = document.getElementById('active-pos-count');
             if (posCountEl) posCountEl.textContent = positions.length ? `${positions.length} Open` : '0 Open';

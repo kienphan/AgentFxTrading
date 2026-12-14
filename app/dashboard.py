@@ -17,7 +17,7 @@ from decimal import ROUND_HALF_UP, Decimal
 import re
 from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
-from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency
+from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency, scope_money_by_currency
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
                              compute_profit_factor)
 import logging
@@ -242,6 +242,37 @@ def get_db():
     """Get database connection."""
     return get_db_connection()
 
+
+def _money_by_currency(conn, configured: List[Dict], all_accounts: List[Dict], scope: str,
+                       account_filter: str, params: List, today: str) -> List[Dict]:
+    """A scope's money per currency, for a scope whose accounts are in different currencies.
+
+    Balance/equity come from the configured accounts (scope_money_by_currency); daily and
+    total P&L from its closed positions, each in the currency of the account that made it.
+    """
+    lines = {m["currency"]: {**m, "daily_pnl": 0.0, "total_pnl": 0.0}
+             for m in scope_money_by_currency(configured, scope)}
+    currency_of = {acc["account_id"]: acc.get("currency") or FALLBACK_CURRENCY for acc in all_accounts}
+    cursor = conn.execute(
+        f"""
+        SELECT account_id,
+               COALESCE(SUM(CASE WHEN DATE(COALESCE(exit_time, entry_time)) = ? THEN pnl ELSE 0 END), 0),
+               COALESCE(SUM(pnl), 0)
+        FROM positions
+        WHERE status = 'closed'{account_filter}
+        GROUP BY account_id
+        """,
+        (today, *params)
+    )
+    for acc_id, daily, total in cursor.fetchall():
+        code = currency_of.get(acc_id, FALLBACK_CURRENCY)
+        line = lines.setdefault(code, {"currency": code, "balance": 0.0, "equity": 0.0,
+                                       "daily_pnl": 0.0, "total_pnl": 0.0})
+        line["daily_pnl"] += float(daily or 0)
+        line["total_pnl"] += float(total or 0)
+    return [{**lines[code], "daily_pnl": round(lines[code]["daily_pnl"], 2),
+             "total_pnl": round(lines[code]["total_pnl"], 2)} for code in sorted(lines)]
+
 def get_portfolio_summary(account_id: str = "all") -> Dict:
     """Get portfolio summary statistics."""
     conn = get_db()
@@ -330,7 +361,19 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
             if sum_row and sum_row[0] is not None:
                 account_balance = sum_row[0]
                 account_equity = sum_row[1]
-        
+
+        # The currency of the scope's money. A scope whose accounts are in different
+        # currencies (a JPY and a USD demo) cannot add its money up: its KPI cards show
+        # money_by_currency, one line per currency, instead of the sums above.
+        cursor = conn.execute("SELECT * FROM accounts")
+        all_accounts = [dict(r) for r in cursor.fetchall()]
+        configured = [acc for acc in all_accounts if acc.get("is_configured") == 1]
+        currency = scope_currency(configured, account_id or "all")
+        money_by_currency = None
+        if currency is None:
+            money_by_currency = _money_by_currency(conn, configured, all_accounts, account_id or "all",
+                                                   account_filter, params, today)
+
         return {
             "open_positions": open_positions,
             "daily_pnl": round(daily_pnl, 2),
@@ -342,7 +385,9 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
             "total_trades": total_trades,
             "account_id": account_id,
             "account_balance": account_balance,
-            "account_equity": account_equity
+            "account_equity": account_equity,
+            "currency": currency,
+            "money_by_currency": money_by_currency,
         }
     finally:
         conn.close()
@@ -700,7 +745,7 @@ async def dashboard_page(request: Request):
     accounts = [acc for acc in all_accounts if acc.get("account_type") == ("live" if mode == "real" else "demo")]
     # The page's money is in the currency of the scope it opens on; the script switches it
     # when another account is picked, from the same map.
-    currency = scope_currency(all_accounts, filter_acc)
+    currency = summary["currency"]
     account_currencies = {acc["account_id"]: acc.get("currency") or FALLBACK_CURRENCY for acc in all_accounts}
     
     response = templates.TemplateResponse(
@@ -729,9 +774,7 @@ async def dashboard_page(request: Request):
 @router.get("/api/dashboard/summary")
 async def api_dashboard_summary(account_id: str = "all"):
     """API endpoint for portfolio summary, with the currency its money is in (None: mixed)."""
-    summary = get_portfolio_summary(account_id)
-    summary["currency"] = scope_currency(get_account_registry().list_accounts(), account_id)
-    return summary
+    return get_portfolio_summary(account_id)
 
 
 @router.get("/api/dashboard/positions")
@@ -1145,7 +1188,8 @@ async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Option
                          ctrader_id: Optional[int] = None, balance: Optional[float] = None,
                          equity: Optional[float] = None, account_type: Optional[str] = None,
                          scope_balance: Optional[Dict[str, float]] = None,
-                         scope_equity: Optional[Dict[str, float]] = None):
+                         scope_equity: Optional[Dict[str, float]] = None,
+                         scope_money: Optional[Dict[str, List[Dict]]] = None):
     """Broadcast a live tick price update.
 
     When a bot has a position open it also reports its own P&L sample (broker net profit and
@@ -1169,9 +1213,11 @@ async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Option
         "ctrader_id": ctrader_id,
         "balance": balance,
         "equity": equity,
-        # Scope totals ('live'/'demo'/'all') from the accounts table, for the selected view
+        # Scope totals ('live'/'demo'/'all') from the accounts table, for the selected view.
+        # scope_money splits them per currency: a scope mixing currencies shows one line each.
         "scope_balance": scope_balance,
         "scope_equity": scope_equity,
+        "scope_money": scope_money,
         "timestamp": datetime.now().isoformat()
     })
 

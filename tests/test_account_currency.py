@@ -5,6 +5,7 @@ registry keeps it, the dashboard picks the currency of the scope on screen, and 
 formatMoney write amounts in it.
 """
 import json
+from datetime import datetime, timezone
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,8 @@ root = Path(__file__).resolve().parent.parent
 if str(root) not in sys.path:
     sys.path.insert(0, str(root))
 
-from app.accounts import FALLBACK_CURRENCY, AccountRegistry, normalize_currency, scope_currency
+from app.accounts import (FALLBACK_CURRENCY, AccountRegistry, normalize_currency, scope_currency,
+                          scope_money_by_currency)
 from app.dashboard import format_money
 
 DASHBOARD = root / "templates" / "dashboard.html"
@@ -61,26 +63,114 @@ def test_schema_migration_is_idempotent(tmp_path):
 
 
 ACCOUNTS = [
-    {"account_id": "live-main", "account_type": "live", "currency": "USD"},
-    {"account_id": "demo-jp", "account_type": "demo", "currency": "JPY"},
-    {"account_id": "demo-old", "account_type": "demo", "currency": None},
+    {"account_id": "live-main", "account_type": "live", "currency": "USD", "last_balance": 5000.0},
+    {"account_id": "demo-jp", "account_type": "demo", "currency": "JPY", "last_balance": 175735.0},
+    # Just added on Setup Instances: no bot has reported it yet
+    {"account_id": "demo-new", "account_type": "demo", "currency": None, "last_balance": 0.0},
 ]
+# A bot built before it sent account_currency: reported, in the fallback currency
+OLD_BOT = {"account_id": "demo-old", "account_type": "demo", "currency": None, "last_balance": 900.0}
 
 
 @pytest.mark.parametrize("scope, accounts, code", [
     ("live-main", ACCOUNTS, "USD"),
     ("demo-jp", ACCOUNTS, "JPY"),
-    ("demo-old", ACCOUNTS, FALLBACK_CURRENCY),        # not reported yet
+    ("demo-new", ACCOUNTS, FALLBACK_CURRENCY),        # not reported yet
     ("nope", ACCOUNTS, FALLBACK_CURRENCY),
     ("live", ACCOUNTS, "USD"),
-    ("demo", ACCOUNTS, None),                          # JPY + USD fallback: mixed
-    ("demo", ACCOUNTS[:2], "JPY"),
+    ("demo", ACCOUNTS, "JPY"),                         # the unreported account does not count
+    ("demo", ACCOUNTS + [OLD_BOT], None),              # JPY + USD fallback: mixed
+    ("demo", ACCOUNTS[2:], FALLBACK_CURRENCY),         # nothing reported in the scope yet
     ("all", ACCOUNTS[:1], "USD"),
     ("all", ACCOUNTS, None),
     ("demo", [], FALLBACK_CURRENCY),
 ])
 def test_scope_currency(scope, accounts, code):
     assert scope_currency(accounts, scope) == code
+
+
+def test_scope_money_is_summed_per_currency():
+    accounts = ACCOUNTS + [
+        {"account_id": "demo-us", "account_type": "demo", "currency": "USD",
+         "last_balance": 1000.0, "last_equity": 990.0},
+        {"account_id": "demo-us2", "account_type": "demo", "currency": "USD",
+         "last_balance": 500.0, "last_equity": 510.0},
+    ]
+    accounts[1] = {**accounts[1], "last_equity": 176000.0}
+    assert scope_money_by_currency(accounts, "demo") == [
+        {"currency": "JPY", "balance": 175735.0, "equity": 176000.0},
+        {"currency": "USD", "balance": 1500.0, "equity": 1500.0},
+    ]
+    assert [m["currency"] for m in scope_money_by_currency(accounts, "all")] == ["JPY", "USD"]
+    assert scope_money_by_currency(accounts, "live") == [{"currency": "USD", "balance": 5000.0, "equity": 0.0}]
+
+
+def test_scope_money_lists_a_reported_currency_with_no_balance_yet():
+    """A bot that has reported the currency but not a balance yet still gets its line (at 0)."""
+    accounts = [ACCOUNTS[1], {"account_id": "demo-us", "account_type": "demo", "currency": "USD", "last_balance": 0}]
+    assert scope_money_by_currency(accounts, "demo") == [
+        {"currency": "JPY", "balance": 175735.0, "equity": 0.0},
+        {"currency": "USD", "balance": 0.0, "equity": 0.0},
+    ]
+
+
+@pytest.fixture
+def mixed_db(tmp_path, monkeypatch):
+    """A JPY demo and a USD demo account, each with closed trades in its own currency."""
+    import app.dashboard as dashboard_module
+    from app.db import get_db_connection
+
+    from app.portfolio import PortfolioManager
+
+    path = str(tmp_path / "mixed.db")
+    PortfolioManager(db_path=path)  # the real positions schema
+    registry = AccountRegistry(path)
+    registry.upsert_configured_account("demo-10145449", "10145449", "demo", "demo")
+    registry.upsert_configured_account("demo-10148314", "10148314", "demo", "demo-2")
+    registry.upsert_from_bot("10145449", "demo", None, 175735.0, 176100.0, currency="JPY")
+    registry.upsert_from_bot("10148314", "demo", None, 1000.0, 1003.5, currency="USD")
+    conn = get_db_connection(path)
+    today = datetime.now(timezone.utc).date().isoformat()
+    for acc, pnl, day in (("demo-10145449", 1200.0, today), ("demo-10145449", -300.0, "2026-12-01"),
+                          ("demo-10148314", 4.5, today), ("demo-10148314", -2.25, "2026-12-01")):
+        conn.execute(
+            "INSERT INTO positions (bot_id, symbol, side, volume, entry_price, entry_time, exit_time, exit_price, pnl, status, account_id)"
+            " VALUES ('b', 'USDJPY', 'BUY', 0.1, 1.0, ?, ?, 1.0, ?, 'closed', ?)",
+            (f"{day} 01:00:00", f"{day} 02:00:00", pnl, acc))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(dashboard_module, "get_db", lambda: get_db_connection(path))
+    monkeypatch.setattr(dashboard_module, "get_account_registry", lambda: registry)
+    return dashboard_module
+
+
+def test_summary_of_a_mixed_scope_splits_money_per_currency(mixed_db):
+    summary = mixed_db.get_portfolio_summary("demo")
+    assert summary["currency"] is None
+    assert summary["money_by_currency"] == [
+        {"currency": "JPY", "balance": 175735.0, "equity": 176100.0, "daily_pnl": 1200.0, "total_pnl": 900.0},
+        {"currency": "USD", "balance": 1000.0, "equity": 1003.5, "daily_pnl": 4.5, "total_pnl": 2.25},
+    ]
+
+
+def test_summary_of_one_account_keeps_a_single_figure(mixed_db):
+    summary = mixed_db.get_portfolio_summary("demo-10148314")
+    assert summary["currency"] == "USD"
+    assert summary["money_by_currency"] is None
+    assert summary["account_balance"] == 1000.0
+    assert summary["total_pnl"] == 2.25
+
+
+def test_dashboard_page_renders_one_line_per_currency(mixed_db):
+    """First paint of a mixed scope: ¥ and $ on their own lines, never their sum."""
+    from fastapi.testclient import TestClient
+    from app.server import app
+    html = TestClient(app).get("/demo/dashboard").text
+    assert 'id="account-balance" class="kpi-value kpi-value--split kpi-value--mono"' in html
+    assert '<span class="kpi-ccy-line">¥175,735</span><span class="kpi-ccy-line">$1,000.00</span>' in html
+    assert '<span class="kpi-ccy-line kpi-value--profit">+¥1,200</span>' in html
+    assert '<span class="kpi-ccy-line kpi-value--profit">+$4.50</span>' in html
+    assert "176,735" not in html
 
 
 @pytest.mark.parametrize("args, text", [
@@ -131,6 +221,48 @@ def test_format_money_js_matches_the_server(tmp_path):
     out = json.loads(run.stdout)
     assert out[:len(cases)] == [format_money(v, c, s) for v, c, s in cases]
     assert out[len(cases):] == ["¥1,500", "-¥2.5k", "¥40"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_render_money_kpi_js_splits_a_mixed_scope(tmp_path):
+    """Live updates draw a mixed scope's KPI one line per currency, and a single scope as one figure."""
+    src = DASHBOARD.read_text(encoding="utf-8")
+    fns = "\n".join(_js_function(src, name) for name in ("formatMoney", "renderMoneyKpi", "pnlClass", "escapeHtml"))
+    script = tmp_path / "kpi.js"
+    script.write_text(
+        "var displayCurrency = null;\n" + fns + """
+function el(cls) {
+    return {className: cls, innerHTML: '', textContent: '',
+            classList: {contains(c) { return this.owner.className.split(' ').includes(c); }}};
+}
+const bal = el('kpi-value kpi-value--mono'); bal.classList.owner = bal;
+const pnl = el('kpi-value kpi-value--profit'); pnl.classList.owner = pnl;
+const lines = [{currency: 'JPY', balance: 175735.2, daily_pnl: -300},
+               {currency: 'USD', balance: 1000, daily_pnl: 4.5}];
+const out = [];
+renderMoneyKpi(bal, 176735.2, lines, 'balance');
+out.push(bal.className, bal.innerHTML);
+renderMoneyKpi(pnl, -295.5, lines, 'daily_pnl', {signed: true});
+out.push(pnl.className, pnl.innerHTML);
+displayCurrency = 'JPY';
+renderMoneyKpi(bal, 175735.2, [lines[0]], 'balance');
+out.push(bal.className, bal.textContent);
+renderMoneyKpi(pnl, 1200, null, 'daily_pnl', {signed: true});
+out.push(pnl.className, pnl.textContent);
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    run = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [
+        "kpi-value kpi-value--split kpi-value--mono",
+        '<span class="kpi-ccy-line">¥175,735</span><span class="kpi-ccy-line">$1,000.00</span>',
+        "kpi-value kpi-value--split",
+        '<span class="kpi-ccy-line kpi-value--loss">-¥300</span>'
+        '<span class="kpi-ccy-line kpi-value--profit">+$4.50</span>',
+        # Back to one currency: one figure (in a page, textContent drops the lines)
+        "kpi-value kpi-value--mono", "¥175,735",
+        "kpi-value kpi-value--profit", "+¥1,200",
+    ]
 
 
 def test_dashboard_has_no_hardcoded_dollar_amounts():
