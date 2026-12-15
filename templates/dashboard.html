@@ -118,16 +118,16 @@
                 <div class="market-session-bar" id="market-session-bar">
                     <div class="session-group">
                         <span class="td-dim font-bold" style="font-size:0.75rem;"><i data-lucide="clock" class="kpi-icon text-cyan"></i> Sessions:</span>
-                        <span class="session-pill {% if market_sessions.sessions.sydney.active %}session-pill--active{% endif %}" id="sess-sydney" title="Sydney: 21:00-06:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.sydney.active %}session-pill--active{% endif %}" id="sess-sydney" title="Sydney: {{ market_sessions.sessions.sydney.hours }}">
                             <span class="session-pill-dot"></span>Sydney
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.tokyo.active %}session-pill--active{% endif %}" id="sess-tokyo" title="Tokyo: 00:00-09:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.tokyo.active %}session-pill--active{% endif %}" id="sess-tokyo" title="Tokyo: {{ market_sessions.sessions.tokyo.hours }}">
                             <span class="session-pill-dot"></span>Tokyo
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.london.active %}session-pill--active{% endif %}" id="sess-london" title="London: 07:00-16:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.london.active %}session-pill--active{% endif %}" id="sess-london" title="London: {{ market_sessions.sessions.london.hours }}">
                             <span class="session-pill-dot"></span>London
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.new_york.active %}session-pill--active{% endif %}" id="sess-ny" title="New York: 12:00-21:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.new_york.active %}session-pill--active{% endif %}" id="sess-ny" title="New York: {{ market_sessions.sessions.new_york.hours }}">
                             <span class="session-pill-dot"></span>New York
                         </span>
                         <span class="badge {% if market_sessions.is_forex_weekend %}badge--warn{% else %}badge--live{% endif %}" id="market-forex-badge" style="font-size:0.7rem;">
@@ -2530,14 +2530,16 @@
                 const res = await fetch('/api/dashboard/sessions');
                 if (!res.ok) return;
                 const s = await res.json();
-                const setPill = (id, active) => {
+                const setPill = (id, sess) => {
                     const el = document.getElementById(id);
-                    if (el) el.className = `session-pill ${active ? 'session-pill--active' : ''}`;
+                    if (!el) return;
+                    el.className = `session-pill ${sess.active ? 'session-pill--active' : ''}`;
+                    el.title = `${sess.name}: ${sess.hours}`;
                 };
-                setPill('sess-sydney', s.sessions.sydney.active);
-                setPill('sess-tokyo', s.sessions.tokyo.active);
-                setPill('sess-london', s.sessions.london.active);
-                setPill('sess-ny', s.sessions.new_york.active);
+                setPill('sess-sydney', s.sessions.sydney);
+                setPill('sess-tokyo', s.sessions.tokyo);
+                setPill('sess-london', s.sessions.london);
+                setPill('sess-ny', s.sessions.new_york);
 
                 const kzBanner = document.getElementById('kz-banner');
                 const kzTitle = document.getElementById('kz-title');

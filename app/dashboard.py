@@ -15,8 +15,9 @@ import asyncio
 import math
 from decimal import ROUND_HALF_UP, Decimal
 import re
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, time as dt_time, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
+from zoneinfo import ZoneInfo
 from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency, scope_money_by_currency
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
                              compute_profit_factor)
@@ -555,55 +556,101 @@ def get_latest_ai_decisions(limit: int = 5, symbol: Optional[str] = None) -> Lis
         return filtered[:limit]
     return _latest_decisions[:limit]
 
-def get_market_sessions_info() -> Dict:
-    """Calculate current market sessions, Judas killzones, and weekend status."""
-    now_utc = datetime.now(timezone.utc)
-    weekday = now_utc.weekday()  # 0=Monday ... 4=Friday, 5=Saturday, 6=Sunday
-    hour = now_utc.hour
-    minute = now_utc.minute
-    current_time_dec = hour + (minute / 60.0)
+LONDON_TZ = ZoneInfo("Europe/London")
+NEW_YORK_TZ = ZoneInfo("America/New_York")
 
-    # Forex market schedule: Closes Friday 21:00 UTC, Opens Sunday 21:00 UTC
-    is_forex_weekend = (weekday == 4 and current_time_dec >= 21.0) or (weekday == 5) or (weekday == 6 and current_time_dec < 21.0)
+# Trading sessions, each in its own market's clock, so their UTC hours follow local DST:
+# London and New York sit an hour later in UTC during the northern winter, Sydney an hour
+# earlier during its own summer, Tokyo never moves.
+MARKET_SESSIONS = (
+    ("sydney", "Sydney", ZoneInfo("Australia/Sydney"), dt_time(7, 0), dt_time(16, 0)),
+    ("tokyo", "Tokyo", ZoneInfo("Asia/Tokyo"), dt_time(9, 0), dt_time(18, 0)),
+    ("london", "London", LONDON_TZ, dt_time(8, 0), dt_time(17, 0)),
+    ("new_york", "New York", NEW_YORK_TZ, dt_time(8, 0), dt_time(17, 0)),
+)
 
-    # Trading Sessions (UTC)
-    # Sydney: 21:00 - 06:00 UTC
-    sydney_active = (current_time_dec >= 21.0 or current_time_dec < 6.0) and not (weekday == 5 or (weekday == 4 and current_time_dec >= 21.0))
-    # Tokyo: 00:00 - 09:00 UTC
-    tokyo_active = (0.0 <= current_time_dec < 9.0) and not is_forex_weekend
-    # London: 07:00 - 16:00 UTC
-    london_active = (7.0 <= current_time_dec < 16.0) and not is_forex_weekend
-    # New York: 12:00 - 21:00 UTC
-    ny_active = (12.0 <= current_time_dec < 21.0) and not is_forex_weekend
+# FX closes Friday 17:00 New York and reopens Sunday 17:00 New York: 21:00 UTC while the
+# US is on summer time, 22:00 UTC in winter.
+FX_WEEK_EDGE_NY = dt_time(17, 0)
 
-    # Judas Killzones (UTC)
-    # London Open Killzone: 07:00 - 10:00 UTC
-    london_kz = (7.0 <= current_time_dec < 10.0) and not is_forex_weekend
-    # New York Overlap Killzone: 12:30 - 16:00 UTC
-    ny_kz = (12.5 <= current_time_dec < 16.0) and not is_forex_weekend
+# Judas killzones, each in its own market's clock. AsianRangeJudasSweepBot takes 07:00-10:00
+# and 12:30-16:00 UTC as the summer hours, and with dstRule=Auto (its default, which no preset
+# overrides) moves each one an hour later while Europe or the US is on standard time. That
+# is these local hours all year round, and Europe/London and America/New_York switch on the
+# same instants as the bot's IsEuropeDst and IsUsDst.
+JUDAS_KILLZONES = (
+    ("London Open Killzone", "London KZ", LONDON_TZ, dt_time(8, 0), dt_time(11, 0)),
+    ("NY Overlap Killzone", "NY KZ", NEW_YORK_TZ, dt_time(8, 30), dt_time(12, 0)),
+)
 
-    active_kz_name = "Outside Killzones"
-    if london_kz:
-        active_kz_name = "London Open Killzone (07:00-10:00 UTC)"
-    elif ny_kz:
-        active_kz_name = "NY Overlap Killzone (12:30-16:00 UTC)"
 
-    # Next Killzone Countdown
-    next_kz_text = ""
-    if london_kz or ny_kz:
-        next_kz_text = "Active Now"
-    elif not is_forex_weekend:
-        if current_time_dec < 7.0:
-            diff_h = 7.0 - current_time_dec
-            next_kz_text = f"London KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
-        elif current_time_dec < 12.5:
-            diff_h = 12.5 - current_time_dec
-            next_kz_text = f"NY KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
-        else:
-            diff_h = (24.0 - current_time_dec) + 7.0
-            next_kz_text = f"London KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
+def is_fx_weekend(now_utc: datetime) -> bool:
+    """True from the Friday 17:00 New York close to the Sunday 17:00 New York reopen."""
+    ny = now_utc.astimezone(NEW_YORK_TZ)
+    weekday, clock = ny.weekday(), ny.time()
+    return (weekday == 4 and clock >= FX_WEEK_EDGE_NY) or weekday == 5 or (weekday == 6 and clock < FX_WEEK_EDGE_NY)
+
+
+def get_market_session_status(now_utc: datetime, fx_weekend: bool) -> Dict[str, Dict]:
+    """Each trading session: open or not at `now_utc`, and today's local hours expressed in UTC."""
+    sessions = {}
+    for key, name, tz, start, end in MARKET_SESSIONS:
+        local = now_utc.astimezone(tz)
+        start_utc = datetime.combine(local.date(), start, tzinfo=tz).astimezone(timezone.utc)
+        end_utc = datetime.combine(local.date(), end, tzinfo=tz).astimezone(timezone.utc)
+        sessions[key] = {
+            "name": name,
+            # A session runs on its own Monday to Friday, and only while FX is open: Sydney's
+            # Monday starts on Sunday in UTC, before the reopen.
+            "active": not fx_weekend and local.weekday() < 5 and start <= local.time() < end,
+            "hours": f"{start_utc:%H:%M}-{end_utc:%H:%M} UTC",
+        }
+    return sessions
+
+
+def _judas_killzone_windows(now_utc: datetime) -> List[tuple]:
+    """(name, short_name, start_utc, end_utc) for every weekday killzone from yesterday to a week ahead."""
+    windows = []
+    for name, short_name, tz, start, end in JUDAS_KILLZONES:
+        today = now_utc.astimezone(tz).date()
+        for offset in range(-1, 8):
+            day = today + timedelta(days=offset)
+            if day.weekday() >= 5:  # FX is shut on Saturday and Sunday
+                continue
+            windows.append((
+                name,
+                short_name,
+                datetime.combine(day, start, tzinfo=tz).astimezone(timezone.utc),
+                datetime.combine(day, end, tzinfo=tz).astimezone(timezone.utc),
+            ))
+    return sorted(windows, key=lambda w: w[2])
+
+
+def get_judas_killzone(now_utc: datetime) -> Dict:
+    """The Judas killzone open at `now_utc`, or the next one, with its hours in UTC."""
+    windows = _judas_killzone_windows(now_utc)
+    for name, _, start, end in windows:
+        if start <= now_utc < end:
+            return {
+                "active": True,
+                "name": f"{name} ({start:%H:%M}-{end:%H:%M} UTC)",
+                "next_in": "Active Now",
+            }
+
+    _, short_name, start, _ = next(w for w in windows if w[2] > now_utc)
+    wait = start - now_utc
+    if wait < timedelta(days=1):
+        minutes = int(wait.total_seconds() // 60)
+        next_in = f"{short_name} in {minutes // 60}h {minutes % 60}m"
     else:
-        next_kz_text = "Market opens Mon 07:00 UTC"
+        next_in = f"{short_name} {start:%a %H:%M} UTC"
+    return {"active": False, "name": "Outside Killzones", "next_in": next_in}
+
+
+def get_market_sessions_info(now_utc: Optional[datetime] = None) -> Dict:
+    """Calculate current market sessions, Judas killzones, and weekend status."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    is_forex_weekend = is_fx_weekend(now_utc)
 
     return {
         "utc_time": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -611,17 +658,8 @@ def get_market_sessions_info() -> Dict:
         "is_forex_weekend": is_forex_weekend,
         "forex_status": "CLOSED (Weekend)" if is_forex_weekend else "OPEN",
         "crypto_status": "OPEN 24/7",
-        "sessions": {
-            "sydney": {"name": "Sydney", "active": sydney_active, "hours": "21:00-06:00 UTC"},
-            "tokyo": {"name": "Tokyo", "active": tokyo_active, "hours": "00:00-09:00 UTC"},
-            "london": {"name": "London", "active": london_active, "hours": "07:00-16:00 UTC"},
-            "new_york": {"name": "New York", "active": ny_active, "hours": "12:00-21:00 UTC"}
-        },
-        "killzone": {
-            "active": (london_kz or ny_kz),
-            "name": active_kz_name,
-            "next_in": next_kz_text
-        }
+        "sessions": get_market_session_status(now_utc, is_forex_weekend),
+        "killzone": get_judas_killzone(now_utc),
     }
 
 def get_asset_exposure(account_id: str = "all") -> Dict:
