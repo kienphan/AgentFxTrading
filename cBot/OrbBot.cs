@@ -536,9 +536,13 @@ namespace cAlgo.Robots
             if (_orFinalized) return;
             _orFinalized = true;
 
-            // A cold start or a restart after the window closed would otherwise lose the session:
-            // the incremental collection only sees bars that close while the bot is running.
-            if (!_orHadWindow) BackfillOrFromHistory();
+            // Rebuild even after collecting some bars: a restart inside the OR window can leave
+            // the incremental range missing its first bars.
+            _orHadWindow = false;
+            _orBarCount = 0;
+            _orHigh = double.MinValue;
+            _orLow = double.MaxValue;
+            BackfillOrFromHistory();
 
             if (!_orHadWindow || _orHigh == double.MinValue || _orLow == double.MaxValue)
             {
@@ -558,8 +562,7 @@ namespace cAlgo.Robots
         }
 
         /// <summary>
-        /// Rebuilds the window from Bars history. Only reached when the incremental collection saw
-        /// no bar inside it — the bot started after the window had already closed.
+        /// Rebuilds the window from closed bars in history, including bars missed during a restart.
         /// </summary>
         private void BackfillOrFromHistory()
         {
@@ -966,6 +969,16 @@ namespace cAlgo.Robots
                     fixedUnits = Symbol.NormalizeVolumeInUnits(Symbol.VolumeInUnitsMax, RoundingMode.Down);
 
                 dollarRisk = fixedUnits * perUnitRisk;
+                if (fixedUnits > Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize, RoundingMode.Down))
+                {
+                    refusal = $"fixed lots ({FixedLots:F2}) exceeds Max Lots per Trade ({MaxAllowedLots:F2})";
+                    return 0.0;
+                }
+                if (MaxDollarRiskPerTrade > 0 && dollarRisk > MaxDollarRiskPerTrade)
+                {
+                    refusal = $"order dollar risk ${dollarRisk:F2} exceeds MaxDollarRisk ${MaxDollarRiskPerTrade:F2}";
+                    return 0.0;
+                }
                 return fixedUnits;
             }
 

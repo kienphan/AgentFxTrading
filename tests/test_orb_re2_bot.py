@@ -184,7 +184,7 @@ def test_a_narrow_opening_range_skips_the_session():
 
 def test_a_range_missed_while_the_bot_was_down_is_rebuilt_from_history():
     assert "private void BackfillOrFromHistory()" in SOURCE
-    assert "if (!_orHadWindow) BackfillOrFromHistory();" in SOURCE
+    assert "BackfillOrFromHistory();" in SOURCE
 
 
 def test_the_session_roll_over_resets_the_whipsaw_memory():

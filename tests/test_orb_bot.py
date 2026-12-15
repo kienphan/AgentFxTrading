@@ -146,7 +146,7 @@ def test_a_narrow_range_skips_the_session_instead_of_trading_noise():
 def test_a_range_missed_while_the_bot_was_down_is_rebuilt_from_history():
     # A restart (the watchdog) after the window closed must not cost the session.
     assert "private void BackfillOrFromHistory()" in SOURCE
-    assert "if (!_orHadWindow) BackfillOrFromHistory();" in SOURCE
+    assert "BackfillOrFromHistory();" in SOURCE
 
 
 # --- the previous session's opening range (regime / bias) ---------------------------------

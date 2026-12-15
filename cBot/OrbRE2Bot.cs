@@ -535,8 +535,12 @@ namespace cAlgo.Robots
             if (_orFinalized) return;
             _orFinalized = true;
 
-            // A restart after the window closed would otherwise lose the session.
-            if (!_orHadWindow) BackfillOrFromHistory();
+            // A restart during the window can leave an incomplete incremental range.
+            _orHadWindow = false;
+            _orBarCount = 0;
+            _orHigh = double.MinValue;
+            _orLow = double.MaxValue;
+            BackfillOrFromHistory();
 
             if (!_orHadWindow || _orHigh == double.MinValue || _orLow == double.MaxValue)
             {
@@ -951,6 +955,16 @@ namespace cAlgo.Robots
                     fixedUnits = Symbol.NormalizeVolumeInUnits(Symbol.VolumeInUnitsMax, RoundingMode.Down);
 
                 dollarRisk = fixedUnits * perUnitRisk;
+                if (fixedUnits > Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize, RoundingMode.Down))
+                {
+                    refusal = $"fixed lots ({FixedLots:F2}) exceeds Max Lots per Trade ({MaxAllowedLots:F2})";
+                    return 0.0;
+                }
+                if (MaxDollarRiskPerTrade > 0 && dollarRisk > MaxDollarRiskPerTrade)
+                {
+                    refusal = $"order dollar risk ${dollarRisk:F2} exceeds MaxDollarRisk ${MaxDollarRiskPerTrade:F2}";
+                    return 0.0;
+                }
                 return fixedUnits;
             }
 
