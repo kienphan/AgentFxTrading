@@ -840,7 +840,10 @@ async def api_sync_manual_trades():
         count, inserted = await asyncio.to_thread(_do_sync)
         if count > 0:
             try:
-                await broadcast_update(account_id="live-6094347")
+                live_accounts = [acc["account_id"] for acc in get_account_registry().list_accounts()
+                                 if acc.get("account_type") == "live"]
+                for acc_id in live_accounts:
+                    await broadcast_update(account_id=acc_id)
             except Exception:
                 pass
         return {"success": True, "synced_count": count, "message": f"Successfully synced {count} manual trades"}
@@ -1329,7 +1332,7 @@ def api_get_bots():
         cfg["health_reason"] = health_info.get("reason", "")
         cmd_lower = (cfg.get("run_command") or "").lower()
         name_lower = (cfg.get("name") or "").lower()
-        if 'accountlabel="live"' in cmd_lower or "accountlabel='live'" in cmd_lower or "accountlabel=live" in cmd_lower or "-live" in name_lower or "live-" in name_lower or "_live" in name_lower or "--account=6094347" in cmd_lower:
+        if 'accountlabel="live"' in cmd_lower or "accountlabel='live'" in cmd_lower or "accountlabel=live" in cmd_lower or "-live" in name_lower or "live-" in name_lower or "_live" in name_lower:
             cfg["account_type"] = "live"
         else:
             cfg["account_type"] = "demo"
