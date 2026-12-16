@@ -87,6 +87,9 @@ body.app-shell{font-family:var(--font-ui);background:var(--bg-app);color:var(--t
 .kpi-value{font-size:1.15rem;font-weight:700;font-variant-numeric:tabular-nums;color:var(--text-primary);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kpi-value--profit{color:var(--profit)}.kpi-value--loss{color:var(--loss)}.kpi-value--warn{color:#ffa726;animation:pulse-dot 2s ease-in-out infinite}
 .kpi-value--mono{font-family:var(--font-mono);font-size:1.02rem}
+/* A scope mixing currencies: one smaller line per currency instead of one sum */
+.kpi-value.kpi-value--split{display:flex;flex-direction:column;font-size:0.82rem;line-height:1.25}
+.kpi-ccy-line{overflow:hidden;text-overflow:ellipsis}
 .panel{background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:var(--radius);overflow:hidden;margin-bottom:14px}
 .panel:last-child{margin-bottom:0}
 .panel-header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--border-subtle);background:var(--bg-elevated)}

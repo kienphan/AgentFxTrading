@@ -54,15 +54,16 @@ def test_bot_badge_escapes_the_bot_id():
 
 
 RENDERERS = [
-    "escapeHtml", "formatMoney", "pnlClass", "accountBadge", "sideChip", "pnlCellHtml",
+    "escapeHtml", "formatMoney", "rowCurrency", "renderMoneyKpi", "pnlClass", "accountBadge", "sideChip", "pnlCellHtml",
     "sltpLineHtml", "sltpCellHtml", "tradeTimesHtml", "closeReasonHtml", "botBadge", "closeButtonHtml",
     "levelsButtonHtml",
     "updateDashboard", "updateTradeHistory", "renderAiDecisionsFeed",
     "lbHas", "lbVnToday", "lbAddDays", "lbIsoDay", "lbRangeFor", "lbShortDay", "lbRangeText", "lbPeriodLabel",
     "applyLbControls", "lbRankCell", "lbBotCells", "lbWinRateCell", "lbProfitFactorCell", "lbTradesCell",
     "lbScoreCell", "lbReturnDdCell", "lbEmptyRow",
-    "lbSortValue", "lbSortedRows", "renderLeaderboard",
-    "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull", "lbCurveMoney", "lbEnsureCurveChart", "renderBotPnlCurves",
+    "lbSortValue", "lbCurrencyGroup", "lbSortedRows", "renderLeaderboard",
+    "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull", "lbCurveMoney", "lbEnsureCurveChart", "lbCurveScales",
+    "renderBotPnlCurves",
     "renderBots", "updateNewsShieldStatus", "renderNewsClusters",
 ]
 

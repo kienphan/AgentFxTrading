@@ -501,6 +501,7 @@ class MarketSnapshot(BaseModel):
     account_label: Optional[str] = None
     account_balance: float = 10000.0
     account_equity: float = 10000.0
+    account_currency: Optional[str] = None  # deposit currency (Account.Asset.Name), e.g. "JPY"
     # Used margin as cTrader reports it (Account.Margin). None from a cBot build that predates
     # the field, in which case check_risk falls back to its per-lot estimate.
     account_margin: Optional[float] = None
@@ -863,6 +864,7 @@ def _resolve_account(snapshot: MarketSnapshot) -> str:
         label=snapshot.account_label,
         balance=snapshot.account_balance,
         equity=snapshot.account_equity,
+        currency=snapshot.account_currency,
     )
 
 # ---- Judas position-management guardrails ----
@@ -2594,7 +2596,8 @@ async def handle_telemetry_tick(request: dict):
             account_type=account_type,
             label=account_label,
             balance=balance,
-            equity=equity
+            equity=equity,
+            currency=request.get("account_currency"),
         )
         
         symbol = request.get("symbol")
@@ -2666,15 +2669,16 @@ async def handle_telemetry_tick(request: dict):
         # Equity is account-level, so it covers manual positions on symbols no bot charts
         # (BTCUSD over the weekend). Send it with the tick instead of waiting for the next
         # summary broadcast, and carry the scope totals the account selector can display.
-        scope_totals = registry.get_equity_totals()
+        scope_money = registry.get_scope_money()
         try:
             await broadcast_tick(symbol=symbol, bid=bid, ask=ask, account_id=account_id,
                                  bot_id=bot_id, pnl=pnl, pips=pips, levels=levels,
                                  balance=balance if balance > 0 else None,
                                  equity=equity if equity > 0 else None,
                                  account_type=account_type,
-                                 scope_balance={k: v["balance"] for k, v in scope_totals.items()},
-                                 scope_equity={k: v["equity"] for k, v in scope_totals.items()})
+                                 scope_balance={k: sum(m["balance"] for m in v) for k, v in scope_money.items()},
+                                 scope_equity={k: sum(m["equity"] for m in v) for k, v in scope_money.items()},
+                                 scope_money=scope_money)
         except Exception:
             pass
             
@@ -2751,7 +2755,8 @@ async def report_position(request: dict):
             account_type=account_type,
             label=account_label,
             balance=account_balance,
-            equity=account_equity
+            equity=account_equity,
+            currency=request.get("account_currency"),
         )
         
         if action == "open":

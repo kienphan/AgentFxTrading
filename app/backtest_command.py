@@ -75,6 +75,7 @@ LOCKED_PARAMS: Dict[str, Dict[str, str]] = {
     "orb": {
         "ApiUrl": DISABLED_URL,
         "AiReportUrl": DISABLED_URL,
+        "CommandPollMs": "0",                 # dashboard commands are for live bots only
     },
 }
 # Never passed to a backtest container, whatever the bot's command says.

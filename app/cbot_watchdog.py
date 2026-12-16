@@ -1,11 +1,16 @@
 import asyncio
 import calendar
 import datetime
+import json
 import logging
+import os
 import re
+import sys
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Any
 from app.docker_manager import docker_manager
+from app.market_hours import NEW_YORK_TZ, is_fx_weekend
 from app.portfolio import get_portfolio_manager
 
 logger = logging.getLogger("AgentFxTrading.Watchdog")
@@ -201,10 +206,55 @@ def is_broker_connectivity_reason(reason: str) -> bool:
 
 
 def is_forex_weekend(now_utc: datetime.datetime) -> bool:
-    """FX closes Friday 21:00 UTC and reopens Sunday 21:00 UTC (mirrors get_market_sessions_info)."""
-    weekday = now_utc.weekday()
-    hour = now_utc.hour + now_utc.minute / 60.0
-    return (weekday == 4 and hour >= 21.0) or weekday == 5 or (weekday == 6 and hour < 21.0)
+    """FX is shut: Friday 17:00 to Sunday 17:00 New York, the dashboard's own weekend.
+
+    In New York time, not fixed UTC hours: in winter the market stays open until 22:00 UTC on
+    Friday, and on Sunday it is still shut at 21:30 UTC when the weekend sleep starts the bots
+    again, so their login loop until the reopen is not taken for a stuck bot.
+    """
+    return is_fx_weekend(now_utc)
+
+
+# ---------------------------------------------------------------------------
+# Weekend sleep
+#
+# While the market is shut, the broker's servers go down for maintenance and every cTrader CLI
+# logs back in every few seconds until they return: the weekend of 2026-12-12 logged about 3,300
+# login attempts per container (~46,000 for 14 bots) against an account with nothing to trade.
+# The watchdog stops the bots after the Friday close and starts the same containers again before
+# the Sunday reopen. No cBot closes positions in OnStop: open positions keep their broker-side
+# SL/TP and the bots adopt them again on start. The window is in New York time, so it follows
+# US DST the way the market's own close and reopen do.
+# ---------------------------------------------------------------------------
+
+NEW_YORK = NEW_YORK_TZ
+WEEKEND_SLEEP_FROM = datetime.time(17, 10)  # Friday: FX, gold and US indices close at 17:00 NY
+WEEKEND_WAKE_AT = datetime.time(16, 30)     # Sunday: FX reopens at 17:00 NY; 30 min to log in
+WEEKEND_SLEEP_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "weekend_sleep.json"
+# Crypto trades through the weekend: a bot on one of these symbols is left running.
+CRYPTO_SYMBOL_PREFIXES = ("BTC", "ETH", "LTC", "XRP", "SOL", "BCH", "DOGE", "ADA")
+
+
+def weekend_sleep_key(now_utc: datetime.datetime) -> Optional[str]:
+    """The Friday (New York date, ISO) of the weekend sleep window `now_utc` is in, else None."""
+    ny = now_utc.astimezone(NEW_YORK)
+    weekday, clock = ny.weekday(), ny.time()
+    asleep = (
+        (weekday == 4 and clock >= WEEKEND_SLEEP_FROM)
+        or weekday == 5
+        or (weekday == 6 and clock < WEEKEND_WAKE_AT)
+    )
+    if not asleep:
+        return None
+    return (ny.date() - datetime.timedelta(days=weekday - 4)).isoformat()
+
+
+def trades_through_weekend(run_command: Optional[str]) -> bool:
+    """True when the bot's --symbol is a crypto pair, which keeps trading on Saturday and Sunday.
+
+    Takes the flag as `--symbol=BTCUSD` or `--symbol BTCUSD`, quoted or not."""
+    m = re.search(r'--symbol(?:=|\s+)("?)([^"\s\\]+)\1', run_command or "", re.IGNORECASE)
+    return bool(m) and m.group(2).upper().startswith(CRYPTO_SYMBOL_PREFIXES)
 
 
 def active_session_start(params: Dict[str, Any], now_utc: datetime.datetime) -> Optional[datetime.datetime]:
@@ -254,7 +304,8 @@ class CbotWatchdog:
         max_restarts_in_window: int = 3,
         window_seconds: int = 600,
         backoff_cooldown_seconds: int = 300,
-        stale_feed_seconds: int = DEFAULT_STALE_FEED_SECONDS
+        stale_feed_seconds: int = DEFAULT_STALE_FEED_SECONDS,
+        weekend_sleep_state: Optional[Path] = None
     ):
         self.check_interval_seconds = check_interval_seconds
         self.cooldown_seconds = cooldown_seconds
@@ -262,6 +313,9 @@ class CbotWatchdog:
         self.window_seconds = window_seconds
         self.backoff_cooldown_seconds = backoff_cooldown_seconds
         self.stale_feed_seconds = stale_feed_seconds
+        # Where the weekend sleep remembers the containers it stopped; None turns the sleep off.
+        self.weekend_sleep_state = weekend_sleep_state
+        self._sleep_state: Optional[Dict[str, Any]] = None
 
         # Per-bot restart timestamps: bot_name -> list of float timestamps
         self._restart_history: Dict[str, List[float]] = {}
@@ -309,7 +363,9 @@ class CbotWatchdog:
         if name not in self._restart_history:
             self._restart_history[name] = []
         self._restart_history[name].append(now)
+        self._record_event(name, reason, success, message)
 
+    def _record_event(self, name: str, reason: str, success: bool, message: str):
         event = {
             "timestamp": self._now_gmt7_str(),
             "bot_name": name,
@@ -321,7 +377,7 @@ class CbotWatchdog:
         if len(self._recent_events) > 50:
             self._recent_events.pop()
 
-    def check_and_heal(self) -> List[Dict[str, Any]]:
+    def check_and_heal(self, now_utc: Optional[datetime.datetime] = None) -> List[Dict[str, Any]]:
         """
         Inspect all configured cBots and auto-heal any stuck containers.
         Returns list of actions taken.
@@ -334,8 +390,11 @@ class CbotWatchdog:
 
         pm = get_portfolio_manager()
         configs = pm.get_cbot_configs()
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        if now_utc is None:
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
         weekend = is_forex_weekend(now_utc)
+        # Before the health checks: a container it stops reads as exited below, so it is not healed.
+        self._weekend_sleep(configs, now_utc)
 
         fresh_health: Dict[str, Dict[str, Any]] = {}
         for config in configs:
@@ -415,6 +474,101 @@ class CbotWatchdog:
     def last_health(self, name: str) -> Optional[Dict[str, Any]]:
         """check_cbot_health() result for `name` from the latest cycle, or None before the first one."""
         return self._last_health.get(name)
+
+    def _load_sleep_state(self) -> Dict[str, Any]:
+        if self._sleep_state is None:
+            self._sleep_state = {}
+            if self.weekend_sleep_state is not None:
+                try:
+                    self._sleep_state = json.loads(Path(self.weekend_sleep_state).read_text())
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    logger.error(f"[CBOT WATCHDOG] Unreadable weekend sleep state {self.weekend_sleep_state}: {e}")
+        return self._sleep_state
+
+    def _save_sleep_state(self, state: Dict[str, Any]) -> None:
+        self._sleep_state = state
+        path = Path(self.weekend_sleep_state)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, indent=2))
+            tmp.replace(path)
+        except Exception as e:
+            logger.error(f"[CBOT WATCHDOG] Could not save weekend sleep state {path}: {e}")
+
+    def _weekend_sleep(self, configs: List[Dict[str, Any]], now_utc: datetime.datetime) -> None:
+        """Stop the bots for the market's weekend and start them again before the reopen.
+
+        The state file names the containers the watchdog stopped, so a service restart
+        mid-weekend neither stops a bot someone started by hand nor forgets to start the others.
+        A stop or start that fails is retried next cycle. The file is written before the first
+        stop and after each one, so a restart part-way through the stops loses none of them.
+        """
+        if self.weekend_sleep_state is None:
+            return
+
+        key = weekend_sleep_key(now_utc)
+        state = self._load_sleep_state()
+        by_name = {config["name"]: config for config in configs}
+        stopped: List[str] = list(state.get("stopped", []))
+        pending: List[str] = list(state.get("pending", []))
+
+        if key:
+            if state.get("weekend") != key:
+                running = docker_manager.running_container_names()
+                pending = sorted(
+                    name for name, config in by_name.items()
+                    if name in running and not trades_through_weekend(config.get("run_command"))
+                )
+                logger.info(
+                    f"[CBOT WATCHDOG] Market closed for the weekend: stopping {len(pending)} bot(s) "
+                    f"until Sunday {WEEKEND_WAKE_AT:%H:%M} New York time."
+                )
+                # The plan goes to disk before the first stop. After a restart the running
+                # containers no longer include the ones already stopped, so the plan, not
+                # them, says which bots are still to stop.
+                self._save_sleep_state({"weekend": key, "stopped": list(stopped), "pending": list(pending)})
+            for name in list(pending):
+                result = docker_manager.stop_container(name)
+                message = result.get("message", "")
+                if result.get("success"):
+                    pending.remove(name)
+                    if name not in stopped:
+                        stopped.append(name)
+                    logger.info(f"[CBOT WATCHDOG] Weekend sleep: stopped '{name}'.")
+                    self._record_event(name, "Weekend sleep: market closed", True, message)
+                elif "not found" in message.lower():
+                    pending.remove(name)   # removed meanwhile: nothing to start on Sunday
+                else:
+                    logger.error(f"[CBOT WATCHDOG] Weekend sleep: could not stop '{name}': {message}")
+                    continue   # stays pending: retried next cycle
+                # Saved after every stop, not once at the end: a restart between two stops must
+                # still find this bot among the ones to start on Sunday.
+                self._save_sleep_state({"weekend": key, "stopped": list(stopped), "pending": list(pending)})
+            return
+
+        if stopped or pending:
+            still_stopped = []
+            # A bot whose stop kept failing is started as well if it is down by now (the stop
+            # went through late, or it exited on its own): nothing else brings it back.
+            for name in stopped + [name for name in pending if name not in stopped]:
+                config = by_name.get(name)
+                if config is None:
+                    logger.info(f"[CBOT WATCHDOG] Weekend wake: '{name}' has no config any more, not starting it.")
+                    continue
+                if docker_manager.get_container_status(name).get("status") == "running":
+                    continue   # someone started it already
+                result = docker_manager.start_container(name, config.get("run_command") or "")
+                message = result.get("message", "")
+                if result.get("success"):
+                    logger.info(f"[CBOT WATCHDOG] Weekend wake: started '{name}'.")
+                else:
+                    still_stopped.append(name)
+                    logger.error(f"[CBOT WATCHDOG] Weekend wake: could not start '{name}': {message}")
+                self._record_event(name, "Weekend wake: market reopening", bool(result.get("success")), message)
+            self._save_sleep_state({"weekend": state.get("weekend"), "stopped": still_stopped, "pending": []})
 
     def _restart_bot(self, name: str, reason: str, actions: List[Dict[str, Any]]) -> None:
         """Restart `name` unless rate-limited, then record the healing event."""
@@ -511,6 +665,10 @@ class CbotWatchdog:
         bot_id = parse_bot_id(run_command)
         if not bot_id or bot_id not in _bar_seen:
             return None
+        # FlowRSI also sends a tick frame from OnTimer every 10 s, so ticks keep "flowing" after
+        # the Friday close: on 2026-12-11 that restarted it two hours into the weekend.
+        if is_forex_weekend(now_utc):
+            return None
 
         now = now_utc.timestamp()
         if now - _tick_seen_at[bot_id] > TICK_GAP_SECONDS:
@@ -583,7 +741,28 @@ class CbotWatchdog:
             ).astimezone(datetime.timezone(datetime.timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S")
             if self._last_check_time else None,
             "recent_events": self._recent_events[:10],
-            "total_healed_events": len(self._recent_events)
+            "total_healed_events": len(self._recent_events),
+            "weekend_sleep": self._sleep_status(),
         }
 
-cbot_watchdog = CbotWatchdog()
+    def _sleep_status(self) -> Dict[str, Any]:
+        state = self._load_sleep_state()
+        return {
+            "enabled": self.weekend_sleep_state is not None,
+            "asleep": weekend_sleep_key(datetime.datetime.now(datetime.timezone.utc)) is not None,
+            "window": f"Fri {WEEKEND_SLEEP_FROM:%H:%M} - Sun {WEEKEND_WAKE_AT:%H:%M} America/New_York",
+            "stopped": state.get("stopped", []),
+            "pending": state.get("pending", []),
+        }
+
+
+def _weekend_sleep_enabled() -> bool:
+    # Never under pytest: a test that runs the app's lifespan would stop the machine's real bots.
+    if "pytest" in sys.modules:
+        return False
+    return os.getenv("WEEKEND_SLEEP", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+cbot_watchdog = CbotWatchdog(
+    weekend_sleep_state=WEEKEND_SLEEP_STATE_PATH if _weekend_sleep_enabled() else None
+)

@@ -13,10 +13,13 @@ from app.db import get_db_connection
 import json
 import asyncio
 import math
+from decimal import ROUND_HALF_UP, Decimal
 import re
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, time as dt_time, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
-from app.accounts import get_account_registry
+from zoneinfo import ZoneInfo
+from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency, scope_money_by_currency
+from app.market_hours import NEW_YORK_TZ, is_fx_weekend
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
                              compute_profit_factor)
 import logging
@@ -203,9 +206,74 @@ DB_PATH = PROJECT_ROOT / "portfolio.db"
 TEMPLATES_DIR = PROJECT_ROOT / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+# Money is shown in the account's own currency. These mirror what the page's formatMoney gets
+# from Intl.NumberFormat('en-US', {style: 'currency'}), so the server-rendered first paint and
+# the live updates read the same. A code missing here is written as its ISO code.
+_CURRENCY_SYMBOLS = {
+    "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "AUD": "A$", "CAD": "CA$", "NZD": "NZ$",
+    "HKD": "HK$", "CNY": "CN¥", "KRW": "₩", "INR": "₹", "VND": "₫",
+}
+_ZERO_DECIMAL_CURRENCIES = {"JPY", "KRW", "VND", "CLP", "ISK"}
+
+
+def format_money(value, currency: Optional[str] = FALLBACK_CURRENCY, signed: bool = False) -> str:
+    """An amount in `currency` ("¥151,832", "-$12.30"); a None currency (a scope mixing
+    currencies) gives the bare number. signed puts "+" before a gain."""
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    if math.isnan(n):
+        n = 0.0
+    code = (currency or "").upper()
+    decimals = 0 if code in _ZERO_DECIMAL_CURRENCIES else 2
+    symbol = _CURRENCY_SYMBOLS.get(code, f"{code}\u00a0" if code else "")
+    # Round half up, as Intl.NumberFormat does (Python's format would round half to even).
+    rounded = Decimal(str(abs(n))).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    number = f"{rounded:,.{decimals}f}"
+    if rounded == 0:
+        sign = ""
+    else:
+        sign = "-" if n < 0 else ("+" if signed and n > 0 else "")
+    return f"{sign}{symbol}{number}"
+
+
+templates.env.filters["money"] = format_money
+
 def get_db():
     """Get database connection."""
     return get_db_connection()
+
+
+def _money_by_currency(conn, configured: List[Dict], all_accounts: List[Dict], scope: str,
+                       account_filter: str, params: List, today: str) -> List[Dict]:
+    """A scope's money per currency, for a scope whose accounts are in different currencies.
+
+    Balance/equity come from the configured accounts (scope_money_by_currency); daily and
+    total P&L from its closed positions, each in the currency of the account that made it.
+    """
+    lines = {m["currency"]: {**m, "daily_pnl": 0.0, "total_pnl": 0.0}
+             for m in scope_money_by_currency(configured, scope)}
+    currency_of = {acc["account_id"]: acc.get("currency") or FALLBACK_CURRENCY for acc in all_accounts}
+    cursor = conn.execute(
+        f"""
+        SELECT account_id,
+               COALESCE(SUM(CASE WHEN DATE(COALESCE(exit_time, entry_time)) = ? THEN pnl ELSE 0 END), 0),
+               COALESCE(SUM(pnl), 0)
+        FROM positions
+        WHERE status = 'closed'{account_filter}
+        GROUP BY account_id
+        """,
+        (today, *params)
+    )
+    for acc_id, daily, total in cursor.fetchall():
+        code = currency_of.get(acc_id, FALLBACK_CURRENCY)
+        line = lines.setdefault(code, {"currency": code, "balance": 0.0, "equity": 0.0,
+                                       "daily_pnl": 0.0, "total_pnl": 0.0})
+        line["daily_pnl"] += float(daily or 0)
+        line["total_pnl"] += float(total or 0)
+    return [{**lines[code], "daily_pnl": round(lines[code]["daily_pnl"], 2),
+             "total_pnl": round(lines[code]["total_pnl"], 2)} for code in sorted(lines)]
 
 def get_portfolio_summary(account_id: str = "all") -> Dict:
     """Get portfolio summary statistics."""
@@ -295,7 +363,19 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
             if sum_row and sum_row[0] is not None:
                 account_balance = sum_row[0]
                 account_equity = sum_row[1]
-        
+
+        # The currency of the scope's money. A scope whose accounts are in different
+        # currencies (a JPY and a USD demo) cannot add its money up: its KPI cards show
+        # money_by_currency, one line per currency, instead of the sums above.
+        cursor = conn.execute("SELECT * FROM accounts")
+        all_accounts = [dict(r) for r in cursor.fetchall()]
+        configured = [acc for acc in all_accounts if acc.get("is_configured") == 1]
+        currency = scope_currency(configured, account_id or "all")
+        money_by_currency = None
+        if currency is None:
+            money_by_currency = _money_by_currency(conn, configured, all_accounts, account_id or "all",
+                                                   account_filter, params, today)
+
         return {
             "open_positions": open_positions,
             "daily_pnl": round(daily_pnl, 2),
@@ -307,7 +387,9 @@ def get_portfolio_summary(account_id: str = "all") -> Dict:
             "total_trades": total_trades,
             "account_id": account_id,
             "account_balance": account_balance,
-            "account_equity": account_equity
+            "account_equity": account_equity,
+            "currency": currency,
+            "money_by_currency": money_by_currency,
         }
     finally:
         conn.close()
@@ -417,15 +499,19 @@ def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]
     and the cBot logs use — so each bar matches the platform statement. The Recent Trades table
     still renders the same timestamps in Vietnam time, so a trade after 00:00 VN can sit in the
     previous bar.
+
+    Each day also carries `by_currency`, its P&L per account currency ({"JPY": ..., "USD": ...}).
+    In a scope whose accounts are in different currencies `pnl` adds yen to dollars, so the
+    charts draw `by_currency` instead, one series per currency.
     """
     days = max(1, int(days))
     conn = get_db()
     conn.row_factory = sqlite3.Row
-    history = []
     try:
         query = """
             SELECT
                 DATE(COALESCE(exit_time, entry_time)) as date,
+                account_id,
                 SUM(pnl) as pnl,
                 COUNT(*) as trades
             FROM positions
@@ -438,20 +524,27 @@ def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]
         elif account_id and account_id != "all":
             query += " AND account_id = ?"
             params.append(account_id)
-
-        query += " GROUP BY DATE(COALESCE(exit_time, entry_time)) ORDER BY date DESC LIMIT ?"
-        params.append(days)
-
-        cursor = conn.execute(query, tuple(params))
-        for row in cursor.fetchall():
-            history.append({
-                "date": row["date"],
-                "pnl": round(row["pnl"], 2) if row["pnl"] is not None else 0,
-                "trades": row["trades"]
-            })
+        query += " GROUP BY DATE(COALESCE(exit_time, entry_time)), account_id"
+        rows = conn.execute(query, tuple(params)).fetchall()
+        currency_of = {r["account_id"]: r["currency"]
+                       for r in conn.execute("SELECT account_id, currency FROM accounts").fetchall()}
     finally:
         conn.close()
-    return list(reversed(history))  # Reverse to chronological order
+
+    by_day: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        day = by_day.setdefault(row["date"], {"date": row["date"], "pnl": 0.0, "trades": 0, "by_currency": {}})
+        pnl = float(row["pnl"] or 0.0)
+        code = currency_of.get(row["account_id"]) or FALLBACK_CURRENCY
+        day["pnl"] += pnl
+        day["trades"] += row["trades"]
+        day["by_currency"][code] = day["by_currency"].get(code, 0.0) + pnl
+    # Chronological; str() also orders the date objects PostgreSQL returns
+    history = [by_day[d] for d in sorted(by_day, key=lambda d: str(d) if d is not None else "")[-days:]]
+    for day in history:
+        day["pnl"] = round(day["pnl"], 2)
+        day["by_currency"] = {code: round(v, 2) for code, v in sorted(day["by_currency"].items())}
+    return history
 
 
 # --- In-Memory Store for AI Decisions (Mini-Feed) ---
@@ -475,55 +568,89 @@ def get_latest_ai_decisions(limit: int = 5, symbol: Optional[str] = None) -> Lis
         return filtered[:limit]
     return _latest_decisions[:limit]
 
-def get_market_sessions_info() -> Dict:
-    """Calculate current market sessions, Judas killzones, and weekend status."""
-    now_utc = datetime.now(timezone.utc)
-    weekday = now_utc.weekday()  # 0=Monday ... 4=Friday, 5=Saturday, 6=Sunday
-    hour = now_utc.hour
-    minute = now_utc.minute
-    current_time_dec = hour + (minute / 60.0)
+LONDON_TZ = ZoneInfo("Europe/London")
 
-    # Forex market schedule: Closes Friday 21:00 UTC, Opens Sunday 21:00 UTC
-    is_forex_weekend = (weekday == 4 and current_time_dec >= 21.0) or (weekday == 5) or (weekday == 6 and current_time_dec < 21.0)
+# Trading sessions, each in its own market's clock, so their UTC hours follow local DST:
+# London and New York sit an hour later in UTC during the northern winter, Sydney an hour
+# earlier during its own summer, Tokyo never moves.
+MARKET_SESSIONS = (
+    ("sydney", "Sydney", ZoneInfo("Australia/Sydney"), dt_time(7, 0), dt_time(16, 0)),
+    ("tokyo", "Tokyo", ZoneInfo("Asia/Tokyo"), dt_time(9, 0), dt_time(18, 0)),
+    ("london", "London", LONDON_TZ, dt_time(8, 0), dt_time(17, 0)),
+    ("new_york", "New York", NEW_YORK_TZ, dt_time(8, 0), dt_time(17, 0)),
+)
 
-    # Trading Sessions (UTC)
-    # Sydney: 21:00 - 06:00 UTC
-    sydney_active = (current_time_dec >= 21.0 or current_time_dec < 6.0) and not (weekday == 5 or (weekday == 4 and current_time_dec >= 21.0))
-    # Tokyo: 00:00 - 09:00 UTC
-    tokyo_active = (0.0 <= current_time_dec < 9.0) and not is_forex_weekend
-    # London: 07:00 - 16:00 UTC
-    london_active = (7.0 <= current_time_dec < 16.0) and not is_forex_weekend
-    # New York: 12:00 - 21:00 UTC
-    ny_active = (12.0 <= current_time_dec < 21.0) and not is_forex_weekend
+# Judas killzones, each in its own market's clock. AsianRangeJudasSweepBot takes 07:00-10:00
+# and 12:30-16:00 UTC as the summer hours, and with dstRule=Auto (its default, which no preset
+# overrides) moves each one an hour later while Europe or the US is on standard time. That
+# is these local hours all year round, and Europe/London and America/New_York switch on the
+# same instants as the bot's IsEuropeDst and IsUsDst.
+JUDAS_KILLZONES = (
+    ("London Open Killzone", "London KZ", LONDON_TZ, dt_time(8, 0), dt_time(11, 0)),
+    ("NY Overlap Killzone", "NY KZ", NEW_YORK_TZ, dt_time(8, 30), dt_time(12, 0)),
+)
 
-    # Judas Killzones (UTC)
-    # London Open Killzone: 07:00 - 10:00 UTC
-    london_kz = (7.0 <= current_time_dec < 10.0) and not is_forex_weekend
-    # New York Overlap Killzone: 12:30 - 16:00 UTC
-    ny_kz = (12.5 <= current_time_dec < 16.0) and not is_forex_weekend
 
-    active_kz_name = "Outside Killzones"
-    if london_kz:
-        active_kz_name = "London Open Killzone (07:00-10:00 UTC)"
-    elif ny_kz:
-        active_kz_name = "NY Overlap Killzone (12:30-16:00 UTC)"
+def get_market_session_status(now_utc: datetime, fx_weekend: bool) -> Dict[str, Dict]:
+    """Each trading session: open or not at `now_utc`, and today's local hours expressed in UTC."""
+    sessions = {}
+    for key, name, tz, start, end in MARKET_SESSIONS:
+        local = now_utc.astimezone(tz)
+        start_utc = datetime.combine(local.date(), start, tzinfo=tz).astimezone(timezone.utc)
+        end_utc = datetime.combine(local.date(), end, tzinfo=tz).astimezone(timezone.utc)
+        sessions[key] = {
+            "name": name,
+            # A session runs on its own Monday to Friday, and only while FX is open: Sydney's
+            # Monday starts on Sunday in UTC, before the reopen.
+            "active": not fx_weekend and local.weekday() < 5 and start <= local.time() < end,
+            "hours": f"{start_utc:%H:%M}-{end_utc:%H:%M} UTC",
+        }
+    return sessions
 
-    # Next Killzone Countdown
-    next_kz_text = ""
-    if london_kz or ny_kz:
-        next_kz_text = "Active Now"
-    elif not is_forex_weekend:
-        if current_time_dec < 7.0:
-            diff_h = 7.0 - current_time_dec
-            next_kz_text = f"London KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
-        elif current_time_dec < 12.5:
-            diff_h = 12.5 - current_time_dec
-            next_kz_text = f"NY KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
-        else:
-            diff_h = (24.0 - current_time_dec) + 7.0
-            next_kz_text = f"London KZ in {int(diff_h)}h {int((diff_h%1)*60)}m"
+
+def _judas_killzone_windows(now_utc: datetime) -> List[tuple]:
+    """(name, short_name, start_utc, end_utc) for every weekday killzone from yesterday to a week ahead."""
+    windows = []
+    for name, short_name, tz, start, end in JUDAS_KILLZONES:
+        today = now_utc.astimezone(tz).date()
+        for offset in range(-1, 8):
+            day = today + timedelta(days=offset)
+            if day.weekday() >= 5:  # FX is shut on Saturday and Sunday
+                continue
+            windows.append((
+                name,
+                short_name,
+                datetime.combine(day, start, tzinfo=tz).astimezone(timezone.utc),
+                datetime.combine(day, end, tzinfo=tz).astimezone(timezone.utc),
+            ))
+    return sorted(windows, key=lambda w: w[2])
+
+
+def get_judas_killzone(now_utc: datetime) -> Dict:
+    """The Judas killzone open at `now_utc`, or the next one, with its hours in UTC."""
+    windows = _judas_killzone_windows(now_utc)
+    for name, _, start, end in windows:
+        if start <= now_utc < end:
+            return {
+                "active": True,
+                "name": f"{name} ({start:%H:%M}-{end:%H:%M} UTC)",
+                "next_in": "Active Now",
+            }
+
+    _, short_name, start, _ = next(w for w in windows if w[2] > now_utc)
+    wait = start - now_utc
+    if wait < timedelta(days=1):
+        minutes = int(wait.total_seconds() // 60)
+        next_in = f"{short_name} in {minutes // 60}h {minutes % 60}m"
     else:
-        next_kz_text = "Market opens Mon 07:00 UTC"
+        next_in = f"{short_name} {start:%a %H:%M} UTC"
+    return {"active": False, "name": "Outside Killzones", "next_in": next_in}
+
+
+def get_market_sessions_info(now_utc: Optional[datetime] = None) -> Dict:
+    """Calculate current market sessions, Judas killzones, and weekend status."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    is_forex_weekend = is_fx_weekend(now_utc)
 
     return {
         "utc_time": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -531,17 +658,8 @@ def get_market_sessions_info() -> Dict:
         "is_forex_weekend": is_forex_weekend,
         "forex_status": "CLOSED (Weekend)" if is_forex_weekend else "OPEN",
         "crypto_status": "OPEN 24/7",
-        "sessions": {
-            "sydney": {"name": "Sydney", "active": sydney_active, "hours": "21:00-06:00 UTC"},
-            "tokyo": {"name": "Tokyo", "active": tokyo_active, "hours": "00:00-09:00 UTC"},
-            "london": {"name": "London", "active": london_active, "hours": "07:00-16:00 UTC"},
-            "new_york": {"name": "New York", "active": ny_active, "hours": "12:00-21:00 UTC"}
-        },
-        "killzone": {
-            "active": (london_kz or ny_kz),
-            "name": active_kz_name,
-            "next_in": next_kz_text
-        }
+        "sessions": get_market_session_status(now_utc, is_forex_weekend),
+        "killzone": get_judas_killzone(now_utc),
     }
 
 def get_asset_exposure(account_id: str = "all") -> Dict:
@@ -574,16 +692,23 @@ def get_asset_exposure(account_id: str = "all") -> Dict:
     }
 
 def get_cumulative_equity_curve(days: int = 30, account_id: str = "all") -> List[Dict]:
-    """Compute cumulative PnL curve for high-precision growth visualization."""
+    """Compute cumulative PnL curve for high-precision growth visualization.
+
+    cum_by_currency keeps one running total per account currency: in a scope mixing
+    currencies, cum_pnl adds yen to dollars (see get_daily_pnl_history)."""
     daily = get_daily_pnl_history(days, account_id)
     cumulative = 0.0
+    cum_by_currency: Dict[str, float] = {}
     curve = []
     for d in daily:
         cumulative += float(d.get("pnl", 0.0) or 0.0)
+        for code, pnl in d.get("by_currency", {}).items():
+            cum_by_currency[code] = cum_by_currency.get(code, 0.0) + pnl
         curve.append({
             "date": d["date"],
             "pnl": d["pnl"],
             "cum_pnl": round(cumulative, 2),
+            "cum_by_currency": {code: round(v, 2) for code, v in sorted(cum_by_currency.items())},
             "trades": d.get("trades", 0)
         })
     return curve
@@ -663,6 +788,10 @@ async def dashboard_page(request: Request):
     registry = get_account_registry()
     all_accounts = registry.list_accounts(include_unconfigured=False)
     accounts = [acc for acc in all_accounts if acc.get("account_type") == ("live" if mode == "real" else "demo")]
+    # The page's money is in the currency of the scope it opens on; the script switches it
+    # when another account is picked, from the same map.
+    currency = summary["currency"]
+    account_currencies = {acc["account_id"]: acc.get("currency") or FALLBACK_CURRENCY for acc in all_accounts}
     
     response = templates.TemplateResponse(
         request=request,
@@ -673,6 +802,8 @@ async def dashboard_page(request: Request):
             "history": history,
             "pnl_history": pnl_history,
             "accounts": accounts,
+            "currency": currency,
+            "account_currencies": account_currencies,
             "current_mode": mode,
             "leaderboard": leaderboard,
             "market_sessions": get_market_sessions_info(),
@@ -687,7 +818,7 @@ async def dashboard_page(request: Request):
 
 @router.get("/api/dashboard/summary")
 async def api_dashboard_summary(account_id: str = "all"):
-    """API endpoint for portfolio summary."""
+    """API endpoint for portfolio summary, with the currency its money is in (None: mixed)."""
     return get_portfolio_summary(account_id)
 
 
@@ -1105,7 +1236,8 @@ async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Option
                          ctrader_id: Optional[int] = None, balance: Optional[float] = None,
                          equity: Optional[float] = None, account_type: Optional[str] = None,
                          scope_balance: Optional[Dict[str, float]] = None,
-                         scope_equity: Optional[Dict[str, float]] = None):
+                         scope_equity: Optional[Dict[str, float]] = None,
+                         scope_money: Optional[Dict[str, List[Dict]]] = None):
     """Broadcast a live tick price update.
 
     When a bot has a position open it also reports its own P&L sample (broker net profit and
@@ -1129,9 +1261,11 @@ async def broadcast_tick(symbol: str, bid: float, ask: float, account_id: Option
         "ctrader_id": ctrader_id,
         "balance": balance,
         "equity": equity,
-        # Scope totals ('live'/'demo'/'all') from the accounts table, for the selected view
+        # Scope totals ('live'/'demo'/'all') from the accounts table, for the selected view.
+        # scope_money splits them per currency: a scope mixing currencies shows one line each.
         "scope_balance": scope_balance,
         "scope_equity": scope_equity,
+        "scope_money": scope_money,
         "timestamp": datetime.now().isoformat()
     })
 
@@ -1364,42 +1498,70 @@ async def api_get_bot_command(command_id: str):
     return cmd.for_dashboard()
 
 
-def _config_for_bot(pm, bot_id: str) -> Optional[Dict]:
-    """The cbot_configs row whose container reports `bot_id`, or None."""
-    return next((cfg for cfg in pm.get_cbot_configs() if bot_id_for_config(cfg) == bot_id), None)
+# OrbRE2Bot's --AdoptedBotIds: comma separated, quoted or not, after `=` or a space.
+_ADOPTED_FLAG_RE = re.compile(r'--AdoptedBotIds(?:=|\s+)(?:"([^"]*)"|([^\s"\\]+))')
 
 
-# A cBot reaches the dashboard only through its 2 s command poll. These are the builds that
-# implement modify_sl_tp; an older .algo answers "unknown action" instead.
-COMMAND_EXECUTOR_ALGOS = ("AiAgentBot.algo", "AsianRangeJudasSweepBot.algo", "FlowRsiBot.algo", "HolyBot.algo")
-_ACCOUNT_FLAG_RE = re.compile(r'--account(?:=|\s+)"?(\d+)')
-_SYMBOL_FLAG_RE = re.compile(r'--symbol(?:=|\s+)"?([A-Za-z0-9]+)')
+def _adopted_bot_ids(cfg: Dict) -> Set[str]:
+    """The bot ids whose positions this config's bot manages as its own (--AdoptedBotIds)."""
+    m = _ADOPTED_FLAG_RE.search(cfg.get("run_command") or "")
+    if not m:
+        return set()
+    return {sanitize_bot_id(part) for part in (m.group(1) or m.group(2) or "").split(",") if part.strip()}
 
 
-def _config_account_number(cfg: Dict) -> Optional[str]:
-    m = _ACCOUNT_FLAG_RE.search(cfg.get("run_command") or "")
-    return m.group(1) if m else None
+def _owner_configs(pm, bot_id: str) -> List[Dict]:
+    """The cbot_configs rows whose bot manages positions labelled `bot_id`: the one that reports
+    that id first, then any that adopted it (OrbRE2Bot's AdoptedBotIds, for a renamed
+    predecessor). An adopted position keeps the old id in the DB and on screen."""
+    configs = pm.get_cbot_configs()
+    own = [cfg for cfg in configs if bot_id_for_config(cfg) == bot_id]
+    return own + [cfg for cfg in configs if cfg not in own and bot_id in _adopted_bot_ids(cfg)]
 
 
-def _config_symbol(cfg: Dict) -> Optional[str]:
-    m = _SYMBOL_FLAG_RE.search(cfg.get("run_command") or "")
-    return m.group(1).upper() if m else None
+def _polls_now(bot_id: str) -> bool:
+    """Whether the bot asked for its commands within the last POLL_STALE_S."""
+    age = command_queue.seconds_since_poll(bot_id)
+    return age is not None and age <= bot_commands.POLL_STALE_S
 
 
-def _supports_level_commands(cfg: Dict) -> bool:
-    command = cfg.get("run_command") or ""
-    return any(algo in command for algo in COMMAND_EXECUTOR_ALGOS)
+def _command_owner(pm, pos: Dict, what: str):
+    """The bot that owns the position, if it can take a dashboard command now: (bot_id, None),
+    otherwise (None, why not) so the operator does it in cTrader instead.
 
+    A command (Close, SL/TP) goes to the owner only, never to another bot on the account: who
+    acted on a position must stay obvious. A manual position has no owner. The owner must be
+    polling now (every 2 s): a container that is still logging in, runs an .algo built before
+    the command poll or has CommandPollMs=0 is refused at once instead of letting the command
+    expire after 15 s. `what` ("close the position", "set the levels") ends the message.
 
-def _position_account_number(account_id: Optional[str]) -> Optional[str]:
-    """The broker account number behind a positions.account_id ('live-6200361' -> '6200361')."""
-    if not account_id:
-        return None
-    for acc in get_account_registry().list_accounts(include_unconfigured=True):
-        if acc.get("account_id") == account_id and acc.get("account_number"):
-            return str(acc["account_number"])
-    tail = str(account_id).rsplit("-", 1)[-1]
-    return tail if tail.isdigit() else None
+    A bot that adopted the position's bot id (AdoptedBotIds) owns it too, and takes the command
+    when the bot of that id cannot: it is the one managing the position now.
+    """
+    if pos.get("bot_id") == "manual":
+        return None, f"Manual position: no bot owns it; {what} in cTrader"
+
+    def not_polling(bot_id: str) -> str:
+        return (f"{bot_id} is not taking dashboard commands (no poll in the last "
+                f"{bot_commands.POLL_STALE_S:.0f} s: still logging in, an .algo built before the "
+                f"command poll, or CommandPollMs=0); {what} in cTrader")
+
+    owners = _owner_configs(pm, pos["bot_id"])
+    if not owners:
+        # No config reports this id (a bot run by hand): only its own poll says it is there.
+        return (pos["bot_id"], None) if _polls_now(pos["bot_id"]) else (None, not_polling(pos["bot_id"]))
+
+    why_not = None
+    for owner in owners:
+        bot_id = bot_id_for_config(owner)
+        status = docker_manager.get_container_status(owner["name"]).get("status")
+        if status != "running":
+            why_not = why_not or f"Container {owner['name']} is {status}; {what} in cTrader"
+        elif not _polls_now(bot_id):
+            why_not = why_not or not_polling(bot_id)
+        else:
+            return bot_id, None
+    return None, why_not
 
 
 def _reflect_levels_in_cache(pm, cmd) -> None:
@@ -1423,36 +1585,6 @@ def _reflect_levels_in_cache(pm, cmd) -> None:
                 report["tp_price"] = cmd.tp_price
 
 
-def _level_executor(pm, pos: Dict) -> Optional[Dict]:
-    """A running, command-polling bot on the position's account that can set its SL/TP.
-
-    cTrader exposes every open position to every full-access cBot on the account, so a bot that
-    is not the position's owner can apply the levels when the owner predates command polling
-    (OrbRE2Bot, OrbBot, OrderFlowBot, ...). The owning bot is preferred.
-    """
-    def running(cfg: Dict) -> bool:
-        return docker_manager.get_container_status(cfg["name"]).get("status") == "running"
-
-    own = None if pos.get("bot_id") == "manual" else _config_for_bot(pm, pos["bot_id"])
-    if own and _supports_level_commands(own) and running(own):
-        return own
-
-    candidates = [cfg for cfg in pm.get_cbot_configs()
-                  if _supports_level_commands(cfg) and running(cfg)]
-    account_number = _position_account_number(pos.get("account_id"))
-    if account_number is not None:
-        pool = [cfg for cfg in candidates if _config_account_number(cfg) == account_number]
-    else:
-        pool = candidates
-    if not pool:
-        return None
-    # A bot on the same symbol can validate the levels against its own live quote; a proxy on
-    # another symbol leaves that to the broker.
-    symbol = (pos.get("symbol") or "").upper()
-    same_symbol = [cfg for cfg in pool if _config_symbol(cfg) == symbol]
-    return (same_symbol or pool)[0]
-
-
 @router.post("/api/positions/{position_id}/close")
 def api_close_position(position_id: int):
     """Ask the position's bot to close it at market (Close button in Active Positions)."""
@@ -1462,25 +1594,13 @@ def api_close_position(position_id: int):
         return _error(404, "Position not found or already closed")
     if pos.get("ctrader_id") is None:
         return _error(409, "This position has no cTrader id recorded; close it in cTrader")
-    target_bot = pos["bot_id"]
-    if target_bot == "manual":
-        configs = pm.get_cbot_configs()
-        running = [cfg for cfg in configs if docker_manager.get_container_status(cfg["name"]).get("status") == "running"]
-        matching = next((cfg for cfg in running if pos.get("symbol", "").lower() in cfg["name"].lower()), None)
-        chosen = matching or (running[0] if running else None)
-        if not chosen:
-            return _error(409, "No active cBot container running to execute close; close it in cTrader")
-        target_bot = bot_id_for_config(chosen)
-    else:
-        cfg = _config_for_bot(pm, pos["bot_id"])
-        if cfg:
-            status = docker_manager.get_container_status(cfg["name"]).get("status")
-            if status != "running":
-                return _error(409, f"Container {cfg['name']} is {status}; close the position in cTrader")
+    target_bot, why_not = _command_owner(pm, pos, "close the position")
+    if target_bot is None:
+        return _error(409, why_not)
     cmd = command_queue.enqueue(target_bot, "close_position", int(pos["ctrader_id"]))
     logger.warning(f"[MANUAL] Close requested from the dashboard: {pos['side']} {pos['symbol']} "
-                   f"{pos['volume']}L #{pos['ctrader_id']} of {pos['bot_id']} (command {cmd.id[:8]})")
-    return {"success": True, "command_id": cmd.id, "status": cmd.status}
+                   f"{pos['volume']}L #{pos['ctrader_id']} of {target_bot} (command {cmd.id[:8]})")
+    return {"success": True, "command_id": cmd.id, "status": cmd.status, "bot_id": target_bot}
 
 
 class PositionLevelsRequest(BaseModel):
@@ -1490,11 +1610,12 @@ class PositionLevelsRequest(BaseModel):
 
 @router.post("/api/positions/{position_id}/levels")
 def api_set_position_levels(position_id: int, req: PositionLevelsRequest):
-    """Set SL and/or TP of one open position through a command-polling cBot.
+    """Set SL and/or TP of one open position through the bot that owns it.
 
     The bot applies the prices at the broker and reports back; the dashboard polls the command
     id. A null side is left untouched (the modal always shows the current level). The cBot's own
-    break-even/trailing may move the stop again after this.
+    break-even/trailing may move the stop again after this. No other bot stands in for an owner
+    that cannot take the command: the operator sets the levels in cTrader (see _command_owner).
     """
     pm = get_portfolio_manager()
     pos = pm.get_open_position(position_id)
@@ -1508,17 +1629,15 @@ def api_set_position_levels(position_id: int, req: PositionLevelsRequest):
         if value is not None and (not math.isfinite(value) or value <= 0):
             return _error(422, f"{name} must be a positive finite price")
 
-    cfg = _level_executor(pm, pos)
-    if not cfg:
-        return _error(409, "No command-polling bot is running on this position's account; "
-                           "start one of TMS+ORB, Judas, FlowRSI or HolyBot, or set the levels in cTrader")
-    target_bot = bot_id_for_config(cfg)
+    target_bot, why_not = _command_owner(pm, pos, "set the levels")
+    if target_bot is None:
+        return _error(409, why_not)
     cmd = command_queue.enqueue(target_bot, "modify_sl_tp", int(pos["ctrader_id"]),
                                 sl_price=req.sl_price, tp_price=req.tp_price,
                                 row_id=int(pos["id"]))
     logger.warning(f"[MANUAL] SL/TP requested from the dashboard: {pos['side']} {pos['symbol']} "
-                   f"#{pos['ctrader_id']} of {pos['bot_id']} -> SL={req.sl_price} TP={req.tp_price} "
-                   f"via {target_bot} (command {cmd.id[:8]})")
+                   f"#{pos['ctrader_id']} of {target_bot} -> SL={req.sl_price} TP={req.tp_price} "
+                   f"(command {cmd.id[:8]})")
     return {"success": True, "command_id": cmd.id, "status": cmd.status, "bot_id": target_bot}
 
 

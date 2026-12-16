@@ -508,8 +508,13 @@ namespace cAlgo.Robots
         #endregion
 
         #region Robot Events
+        // Deposit currency ("JPY", "USD"), read once on the cBot thread and sent with every
+        // account report so the dashboard shows money in the account's own currency.
+        private string _accountCurrency;
+
         protected override void OnStart()
         {
+            _accountCurrency = Account.Asset?.Name;
             try { InitializeLicense(); } catch (Exception ex) { Print($"[License Init Warning] {ex.Message}"); }
             if (_isExpired) return;
 
@@ -518,6 +523,7 @@ namespace cAlgo.Robots
             try { InitializeStrategyIndicators(); } catch (Exception ex) { Print($"[Indicators Init Warning] {ex.Message}"); }
             try { InitializeUI(); } catch (Exception ex) { Print($"[UI Init Warning] {ex.Message}"); }
             try { InitializeAsianSession(); } catch (Exception ex) { Print($"[Asian Range Init Warning] {ex.Message}"); }
+            try { RestoreAfterRestart(); } catch (Exception ex) { Print($"[State] Restore after restart failed: {ex.Message}"); }
             GetAdjustedKillzoneHours(Server.Time, out int lStart, out int lEnd, out int nyStart, out int nyEnd);
             bool isEurDst = IsEuropeDst(Server.Time);
             bool isUsDst = IsUsDst(Server.Time);
@@ -1271,7 +1277,13 @@ namespace cAlgo.Robots
             var closedBar = Bars[Bars.Count - 2];
             if (closedBar.OpenTime == _lastStructCheckBarTime) return;
             _lastStructCheckBarTime = closedBar.OpenTime;
+            ApplyStructureBar(closedBar, replay: false);
+        }
 
+        /// <summary>One closed bar through the structural lock. `replay`: a bar that closed
+        /// while the bot was down, rerun on start - same lock, same exits, no Telegram alert.</summary>
+        private void ApplyStructureBar(Bar closedBar, bool replay)
+        {
             double buffer = sweepBufferPips * Symbol.PipSize;
             var openPositions = Positions.FindAll(label, SymbolName);
 
@@ -1280,7 +1292,7 @@ namespace cAlgo.Robots
             {
                 _asianLowBroken = true;
                 Print($"[Judas Structural Guard] Asian Low {_asianLow:F2} broken by decisive close {closedBar.Close:F2} (< {_asianLow - buffer:F2}). BUY sweep side locked for this session.");
-                _ = SendTelegramAlertAsync($"🛑 <b>[Judas Structural Guard]</b>\n{SymbolName}: Asian Low {_asianLow:F2} broken by decisive M15 close ({closedBar.Close:F2}).\nBUY sweep entries locked for the session.");
+                if (!replay) _ = SendTelegramAlertAsync($"🛑 <b>[Judas Structural Guard]</b>\n{SymbolName}: Asian Low {_asianLow:F2} broken by decisive M15 close ({closedBar.Close:F2}).\nBUY sweep entries locked for the session.");
                 foreach (var pos in openPositions)
                 {
                     if (pos.TradeType == TradeType.Buy)
@@ -1297,7 +1309,7 @@ namespace cAlgo.Robots
             {
                 _asianHighBroken = true;
                 Print($"[Judas Structural Guard] Asian High {_asianHigh:F2} broken by decisive close {closedBar.Close:F2} (> {_asianHigh + buffer:F2}). SELL sweep side locked for this session.");
-                _ = SendTelegramAlertAsync($"🛑 <b>[Judas Structural Guard]</b>\n{SymbolName}: Asian High {_asianHigh:F2} broken by decisive M15 close ({closedBar.Close:F2}).\nSELL sweep entries locked for the session.");
+                if (!replay) _ = SendTelegramAlertAsync($"🛑 <b>[Judas Structural Guard]</b>\n{SymbolName}: Asian High {_asianHigh:F2} broken by decisive M15 close ({closedBar.Close:F2}).\nSELL sweep entries locked for the session.");
                 foreach (var pos in openPositions)
                 {
                     if (pos.TradeType == TradeType.Sell)
@@ -1484,6 +1496,126 @@ namespace cAlgo.Robots
         }
         #endregion
 
+        #region State across restarts
+        // A restart used to forget the session: the one-sweep-per-boundary guard and the
+        // structural lock started over (a second sweep trade on the same side, or a counter-trend
+        // entry after a decisive break, became possible), and the equity high-watermark of the
+        // circuit breaker restarted at the current equity. The session comes back from the
+        // account (positions, history, closed bars); the high-watermark from a small state file.
+        // Live only: a backtest never reads or writes it.
+
+        private class BotStateDoc
+        {
+            public double PeakEquity { get; set; }
+            public bool CircuitBreakerActive { get; set; }
+        }
+
+        private BotStateDoc CurrentBotState() => new BotStateDoc
+        {
+            PeakEquity = _peakEquity,
+            CircuitBreakerActive = _isCircuitBreakerActive,
+        };
+
+        private const string BotStateDir = "/root/ctrader_data/bot_state";
+        private string _lastSavedBotState;
+        private DateTime _lastBotStateSaveUtc = DateTime.MinValue;
+        private bool _botStateSaveErrorLogged;
+
+        private string BotStateFile()
+        {
+            string name = new string((BotId + "_" + SymbolName)
+                .Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_').ToArray());
+            return System.IO.Path.Combine(BotStateDir, name + ".json");
+        }
+
+        /// <summary>The state the previous process left, or null (none, unreadable, or a backtest).</summary>
+        private BotStateDoc LoadBotState()
+        {
+            if (RunningMode != RunningMode.RealTime) return null;
+            string path = BotStateFile();
+            try
+            {
+                if (!System.IO.File.Exists(path)) return null;
+                return JsonSerializer.Deserialize<BotStateDoc>(System.IO.File.ReadAllText(path));
+            }
+            catch (Exception ex)
+            {
+                Print($"[State] Ignoring unreadable {path}: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>Writes the state when it changed. `now` false (a value that moves often, such
+        /// as an equity high-watermark) writes at most once a minute.</summary>
+        private void SaveBotState(bool now)
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+            if (!enableEquityProtection) return;
+            if (!now && (DateTime.UtcNow - _lastBotStateSaveUtc).TotalSeconds < 60) return;
+            try
+            {
+                string json = JsonSerializer.Serialize(CurrentBotState());
+                if (json == _lastSavedBotState) return;
+                string path = BotStateFile();
+                System.IO.Directory.CreateDirectory(BotStateDir);
+                string tmp = path + ".tmp";
+                System.IO.File.WriteAllText(tmp, json);
+                if (System.IO.File.Exists(path)) System.IO.File.Delete(path);
+                System.IO.File.Move(tmp, path);
+                _lastSavedBotState = json;
+                _lastBotStateSaveUtc = DateTime.UtcNow;
+            }
+            catch (Exception ex)
+            {
+                if (_botStateSaveErrorLogged) return;
+                _botStateSaveErrorLogged = true;
+                Print($"[State] Could not save {BotStateFile()}: {ex.Message}");
+            }
+        }
+
+        /// <summary>Runs once on start, after InitializeAsianSession.</summary>
+        private void RestoreAfterRestart()
+        {
+            if (RunningMode != RunningMode.RealTime) return;
+
+            var saved = LoadBotState();
+            if (enableEquityProtection && saved != null && saved.PeakEquity > 0)
+            {
+                _peakEquity = Math.Max(_peakEquity, saved.PeakEquity);
+                _isCircuitBreakerActive = saved.CircuitBreakerActive;
+                Print($"[State] Equity high-watermark restored: {_peakEquity:F2} (circuit breaker {(_isCircuitBreakerActive ? "active" : "off")})");
+            }
+
+            if (_asianSessionDate == DateTime.MinValue || _asianLow <= 0 || _asianHigh <= 0) return;
+
+            // One sweep per boundary per session: this session's own entries, open or closed.
+            DateTime sessionStart = _asianSessionDate.AddHours(asianStartHour);
+            foreach (var pos in Positions.FindAll(label, SymbolName))
+            {
+                if (pos.EntryTime < sessionStart) continue;
+                if (pos.TradeType == TradeType.Buy) _sessionBuyTaken = true; else _sessionSellTaken = true;
+            }
+            foreach (var deal in History)
+            {
+                if (deal.Label != label || deal.SymbolName != SymbolName || deal.EntryTime < sessionStart) continue;
+                if (deal.TradeType == TradeType.Buy) _sessionBuyTaken = true; else _sessionSellTaken = true;
+            }
+
+            // Structural lock: the bars closed since the Asian window ended, through the same rule
+            // the live check applies to each closed bar (inside the window the range holds them).
+            DateTime asianEnd = _asianSessionDate.AddHours(asianEndHour);
+            int first = Bars.Count - 1;
+            while (first > 0 && Bars.OpenTimes[first - 1] >= asianEnd) first--;
+            for (int i = first; i <= Bars.Count - 2; i++)
+                ApplyStructureBar(Bars[i], replay: true);
+            if (Bars.Count >= 2) _lastStructCheckBarTime = Bars.OpenTimes[Bars.Count - 2];
+
+            Print($"[State] Session {_asianSessionDate:yyyy-MM-dd} restored: BUY sweep taken {_sessionBuyTaken}, " +
+                  $"SELL sweep taken {_sessionSellTaken}, Asian Low broken {_asianLowBroken}, Asian High broken {_asianHighBroken}");
+        }
+
+        #endregion
+
         #region Risk & Money Management
         private void InitializeRiskManagement()
         {
@@ -1496,6 +1628,7 @@ namespace cAlgo.Robots
             if (Account.Equity > _peakEquity)
             {
                 _peakEquity = Account.Equity;
+                SaveBotState(now: false);
             }
 
             if (_peakEquity > 0)
@@ -1512,12 +1645,14 @@ namespace cAlgo.Robots
                 if (!_isCircuitBreakerActive && _currentDrawdownPercent >= maxEquityDDPercent)
                 {
                     _isCircuitBreakerActive = true;
+                    SaveBotState(now: true);
                     Print($"[Circuit Breaker Triggered] Drawdown reached {_currentDrawdownPercent:F2}% >= {maxEquityDDPercent}%. Reducing Risk Factor by {ddRiskReductionRatio:P0}!");
                     _ = SendTelegramAlertAsync($"âš ï¸ <b>[Circuit Breaker Triggered]</b>\nBot: {label}\nCurrent DD: {_currentDrawdownPercent:F2}%\nThreshold: {maxEquityDDPercent}%\nRisk factor reduced by {ddRiskReductionRatio:P0}.");
                 }
                 else if (_isCircuitBreakerActive && _currentDrawdownPercent < (maxEquityDDPercent * 0.5))
                 {
                     _isCircuitBreakerActive = false;
+                    SaveBotState(now: true);
                     Print($"[Circuit Breaker Reset] Drawdown recovered to {_currentDrawdownPercent:F2}%. Restoring normal risk factor.");
                     _ = SendTelegramAlertAsync($"âœ… <b>[Circuit Breaker Reset]</b>\nBot: {label}\nCurrent DD: {_currentDrawdownPercent:F2}%. Normal risk restored.");
                 }
@@ -2638,6 +2773,7 @@ namespace cAlgo.Robots
             public string account_type { get; set; }
             public string account_label { get; set; }
             public double account_balance { get; set; }
+            public string account_currency { get; set; }
             public double account_equity { get; set; }
             public double account_margin { get; set; }
         }
@@ -3347,6 +3483,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity(),
                     account_margin = Account.Margin
                 };
@@ -3605,6 +3742,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity()
                 };
 
@@ -3650,6 +3788,7 @@ Reply strictly with JSON object.";
                     account_type = Account.IsLive ? "live" : "demo",
                     account_label = string.IsNullOrWhiteSpace(AccountLabel) ? Account.BrokerName : $"{Account.BrokerName} ({AccountLabel.Trim()})",
                     account_balance = Account.Balance,
+                    account_currency = _accountCurrency,
                     account_equity = DashboardEquity()
                 };
 

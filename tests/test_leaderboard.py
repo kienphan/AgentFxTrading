@@ -1106,8 +1106,8 @@ def test_pnl_chart_maps_series_to_datasets(tmp_path):
     axes and tooltip in the unit the server reported."""
     html = DASHBOARD.read_text(encoding="utf-8")
     functions = [_dashboard_function(html, name) for name in
-                 ("escapeHtml", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull", "lbCurveMoney",
-                  "lbEnsureCurveChart", "renderBotPnlCurves")]
+                 ("escapeHtml", "formatMoney", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull",
+                  "lbCurveMoney", "lbEnsureCurveChart", "lbCurveScales", "renderBotPnlCurves")]
     data = {"unit": "usd", "series": [
         {"bot_id": "A", "bot_name": "Bot A", "net": 20.0, "basis": "usd",
          "points": [{"t": 1788231600000, "v": 0.0}, {"t": 1788318000000, "v": 20.0}]},
@@ -1150,6 +1150,57 @@ def test_pnl_chart_maps_series_to_datasets(tmp_path):
     assert out["emptyCanvasHidden"] is True and out["emptyNoteHidden"] is False
     assert out["emptyNote"] == "No closed trades in this period"
     assert out["updates"] >= 4
+
+
+MIXED_CURVE_HARNESS = CURVE_HARNESS.split("const data = ")[0] + """
+var displayCurrency = null;
+const data = %(data)s;
+const out = {};
+renderBotPnlCurves(data);
+out.values = [...els['lb-chart-bot'].innerHTML.matchAll(/value="([^"]*)"/g)].map(m => m[1]);
+out.axes = Object.keys(built.options.scales).sort();
+out.all = built.data.datasets.map(d => [d.label, d.yAxisID, d.ccy]);
+lbChartBot = 'B|USD';
+renderBotPnlCurves(data);
+out.focused = built.data.datasets.map(d => d.label);
+out.yUsd = built.options.scales.y1.ticks.callback(40);
+out.yJpy = built.options.scales.y.ticks.callback(4000);
+// The lot-neutral tab draws one line per bot: the focus stays on the same bot
+renderBotPnlCurves({unit: 'risk', series: [
+    {bot_id: 'A', bot_name: 'Bot A', net: 1, basis: 'risk', currency: null, points: data.series[0].points},
+    {bot_id: 'B', bot_name: 'Bot B', net: 2, basis: 'risk', currency: null, points: data.series[0].points}]});
+out.lotFocus = lbChartBot;
+out.lotFocused = built.data.datasets.map(d => d.label);
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_pnl_chart_of_a_mixed_scope_focuses_one_line_per_currency(tmp_path):
+    """A bot with a JPY and a USD line gets an option for each, and each focuses its own line."""
+    html = DASHBOARD.read_text(encoding="utf-8")
+    functions = [_dashboard_function(html, name) for name in
+                 ("escapeHtml", "formatMoney", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull",
+                  "lbCurveMoney", "lbEnsureCurveChart", "lbCurveScales", "renderBotPnlCurves")]
+    points = [{"t": 1788231600000, "v": 0.0}, {"t": 1788318000000, "v": 1.0}]
+    data = {"unit": "usd", "currency": None, "currencies": ["JPY", "USD"], "series": [
+        {"bot_id": "A", "bot_name": "Bot A", "net": 900.0, "basis": "usd", "currency": "JPY", "points": points},
+        {"bot_id": "B", "bot_name": "Bot B", "net": 500.0, "basis": "usd", "currency": "JPY", "points": points},
+        {"bot_id": "B", "bot_name": "Bot B", "net": 2.25, "basis": "usd", "currency": "USD", "points": points},
+    ]}
+    script = tmp_path / "mixed_curve.js"
+    script.write_text(MIXED_CURVE_HARNESS % {"functions": "\n".join(functions), "data": json.dumps(data)},
+                      encoding="utf-8")
+    run = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, timeout=30,
+                         env={**os.environ, "TZ": "Asia/Saigon"})
+    assert run.returncode == 0, run.stderr
+    out = json.loads(run.stdout)
+    assert out["values"] == ["", "A|JPY", "B|JPY", "B|USD"]
+    assert out["axes"] == ["x", "y", "y1"]
+    assert out["all"] == [["Bot A (JPY)", "y", "JPY"], ["Bot B (JPY)", "y", "JPY"], ["Bot B (USD)", "y1", "USD"]]
+    assert out["focused"] == ["Bot B (USD)"]
+    assert out["yUsd"] == "$40" and out["yJpy"] == "¥4.0k"
+    assert out["lotFocus"] == "B" and out["lotFocused"] == ["Bot B"]
 
 
 SORT_HARNESS = """

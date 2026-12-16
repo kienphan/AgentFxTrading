@@ -118,16 +118,16 @@
                 <div class="market-session-bar" id="market-session-bar">
                     <div class="session-group">
                         <span class="td-dim font-bold" style="font-size:0.75rem;"><i data-lucide="clock" class="kpi-icon text-cyan"></i> Sessions:</span>
-                        <span class="session-pill {% if market_sessions.sessions.sydney.active %}session-pill--active{% endif %}" id="sess-sydney" title="Sydney: 21:00-06:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.sydney.active %}session-pill--active{% endif %}" id="sess-sydney" title="Sydney: {{ market_sessions.sessions.sydney.hours }}">
                             <span class="session-pill-dot"></span>Sydney
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.tokyo.active %}session-pill--active{% endif %}" id="sess-tokyo" title="Tokyo: 00:00-09:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.tokyo.active %}session-pill--active{% endif %}" id="sess-tokyo" title="Tokyo: {{ market_sessions.sessions.tokyo.hours }}">
                             <span class="session-pill-dot"></span>Tokyo
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.london.active %}session-pill--active{% endif %}" id="sess-london" title="London: 07:00-16:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.london.active %}session-pill--active{% endif %}" id="sess-london" title="London: {{ market_sessions.sessions.london.hours }}">
                             <span class="session-pill-dot"></span>London
                         </span>
-                        <span class="session-pill {% if market_sessions.sessions.new_york.active %}session-pill--active{% endif %}" id="sess-ny" title="New York: 12:00-21:00 UTC">
+                        <span class="session-pill {% if market_sessions.sessions.new_york.active %}session-pill--active{% endif %}" id="sess-ny" title="New York: {{ market_sessions.sessions.new_york.hours }}">
                             <span class="session-pill-dot"></span>New York
                         </span>
                         <span class="badge {% if market_sessions.is_forex_weekend %}badge--warn{% else %}badge--live{% endif %}" id="market-forex-badge" style="font-size:0.7rem;">
@@ -143,15 +143,27 @@
                     </div>
                 </div>
 
+                {# A money KPI: one figure, or one line per currency when the scope's accounts are in
+                   different currencies (summary.money_by_currency) and cannot be added up.
+                   renderMoneyKpi in the script redraws it the same way. #}
+                {% macro money_kpi(id, value, key, signed=false, mono=false) %}
+                {% set lines = summary.money_by_currency %}
+                {% if lines and lines|length > 1 %}
+                <div id="{{ id }}" class="kpi-value kpi-value--split{% if mono %} kpi-value--mono{% endif %}">{% for m in lines %}<span class="kpi-ccy-line{% if signed %} {% if m[key] >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}{% endif %}">{{ m[key]|money(m.currency, signed=signed) }}</span>{% endfor %}</div>
+                {% else %}
+                <div id="{{ id }}" class="kpi-value{% if mono %} kpi-value--mono{% endif %}{% if signed %} {% if value >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}{% endif %}">{{ value|money(currency, signed=signed) }}</div>
+                {% endif %}
+                {% endmacro %}
+
                 <!-- KPI Metrics Cards (Strict 1 Row) -->
                 <div class="kpi-grid">
                     <div id="account-balance-card" class="kpi-card">
                         <div class="kpi-label">Balance</div>
-                        <div id="account-balance" class="kpi-value kpi-value--mono">${{ "%.2f"|format(summary.account_balance or 0) }}</div>
+                        {{ money_kpi('account-balance', summary.account_balance or 0, 'balance', mono=true) }}
                     </div>
                     <div id="account-equity-card" class="kpi-card">
                         <div class="kpi-label">Equity</div>
-                        <div id="account-equity" class="kpi-value kpi-value--mono">${{ "%.2f"|format(summary.account_equity or 0) }}</div>
+                        {{ money_kpi('account-equity', summary.account_equity or 0, 'equity', mono=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Open Pos</div>
@@ -159,11 +171,11 @@
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label" title="Ngày chốt sổ theo giờ server cTrader (UTC)">Daily P&amp;L (UTC)</div>
-                        <div id="daily-pnl" class="kpi-value {% if summary.daily_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{% if summary.daily_pnl > 0 %}+{% endif %}${{ summary.daily_pnl }}</div>
+                        {{ money_kpi('daily-pnl', summary.daily_pnl, 'daily_pnl', signed=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Total P&amp;L</div>
-                        <div id="total-pnl" class="kpi-value {% if summary.total_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{% if summary.total_pnl > 0 %}+{% endif %}${{ summary.total_pnl }}</div>
+                        {{ money_kpi('total-pnl', summary.total_pnl, 'total_pnl', signed=true) }}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label">Win Rate</div>
@@ -191,10 +203,11 @@
 
                 {# SL/TP cell: price plus the bot's P&L estimate at that level; falls back to the
                    entry-time pip distance for rows written before prices were recorded. no_tp: the
-                   bot has taken the TP off (a trailed runner), so the trade exits only at its stop. #}
-                {% macro sltp_line(tag, price, pnl, pips, no_tp=false) %}
+                   bot has taken the TP off (a trailed runner), so the trade exits only at its stop.
+                   ccy: the row's account currency (a scope mixing currencies has no page currency). #}
+                {% macro sltp_line(tag, price, pnl, pips, no_tp=false, ccy=none) %}
                 <div class="sltp-line"><span class="sltp-tag">{{ tag }}</span>
-                    {% if price %}<span class="td-mono">{{ price }}</span>{% if pnl is not none %} <span class="{% if pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">{% if pnl > 0 %}+{% elif pnl < 0 %}-{% endif %}${{ '%.2f' | format(pnl | abs) }}</span>{% if tag == 'SL' and pnl > 0 %}{% if no_tp %}<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>{% else %}<span class="sltp-chip" title="Stop is past break-even: if price comes back to it the position still closes at this profit.">locked</span>{% endif %}{% endif %}{% endif %}
+                    {% if price %}<span class="td-mono">{{ price }}</span>{% if pnl is not none %} <span class="{% if pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">{{ pnl|money(ccy or currency, signed=true) }}</span>{% if tag == 'SL' and pnl > 0 %}{% if no_tp %}<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>{% else %}<span class="sltp-chip" title="Stop is past break-even: if price comes back to it the position still closes at this profit.">locked</span>{% endif %}{% endif %}{% endif %}
                     {% elif no_tp %}<span class="sltp-none" title="No take-profit at the broker. FlowRSI removes it when it starts trailing the runner left after the partial close; the position then closes at the SL (or on an AI or manual close).">none · exits at SL</span>
                     {% elif pips %}<span class="td-dim">{{ pips }}p</span>
                     {% else %}<span class="td-dim">—</span>{% endif %}
@@ -234,7 +247,8 @@
                                 </thead>
                                 <tbody id="positions-table">
                                     {% for pos in positions %}
-                                    <tr data-bot="{{ pos.bot_id }}" data-id="{{ pos.id }}" data-ctrader-id="{{ pos.ctrader_id or '' }}">
+                                    {% set row_ccy = account_currencies.get(pos.account_id) or currency %}
+                                    <tr data-bot="{{ pos.bot_id }}" data-id="{{ pos.id }}" data-ctrader-id="{{ pos.ctrader_id or '' }}" data-account="{{ pos.account_id or '' }}">
                                         <td class="col-account account-cell">
                                             {% if pos.account_type == 'live' %}
                                             <span class="badge badge--live"><span class="badge-dot"></span>LIVE</span>
@@ -300,7 +314,7 @@
                                         <td>{{ pos.volume }}L</td>
                                         <td class="td-mono">{{ pos.entry_price }}</td>
                                         <td class="td-mono td-current-price">{{ pos.current_price or pos.entry_price }}{% if pos.price_age_seconds is not none %}<span class="td-dim" title="price from the bot's last snapshot"> ·{{ (pos.price_age_seconds // 60) | int }}m</span>{% endif %}</td>
-                                        <td class="td-sltp">{{ sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp) }}{{ sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp) }}</td>
+                                        <td class="td-sltp">{{ sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp, row_ccy) }}{{ sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp, row_ccy) }}</td>
                                         <td class="td-pnl-live">
                                             {% if pos.unrealized_pnl is none %}
                                             <span class="td-dim" title="broker-reported P&L arrives with the bot's next snapshot">—</span>
@@ -308,14 +322,14 @@
                                             {% set u_pnl = pos.unrealized_pnl %}
                                             {% set u_pips = pos.unrealized_pnl_pips | default(0) %}
                                             <span class="pnl-chip {% if u_pnl >= 0 %}pnl-chip--profit{% else %}pnl-chip--loss{% endif %}">
-                                                {% if u_pnl > 0 %}+{% endif %}${{ u_pnl }} ({% if u_pips > 0 %}+{% endif %}{{ u_pips }}p)
+                                                {{ u_pnl|money(row_ccy, signed=true) }} ({% if u_pips > 0 %}+{% endif %}{{ u_pips }}p)
                                             </span>
                                             {% endif %}
                                         </td>
                                         <td class="td-dim">{{ pos.entry_time }}</td>
                                         <td class="td-actions">
-                                            <button class="log-btn action-sltp-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-ctrader-id="{{ pos.ctrader_id or '' }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}" data-sl="{{ pos.sl_price if pos.sl_price is not none else '' }}" data-tp="{{ pos.tp_price if pos.tp_price is not none else '' }}"{% if not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - set it in cTrader"{% endif %} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>
-                                            <button class="log-btn action-close-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-volume="{{ pos.volume }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}"{% if not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - close it in cTrader"{% endif %} style="background:rgba(229,57,53,0.15); color:var(--loss);">Close</button>
+                                            <button class="log-btn action-sltp-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-ctrader-id="{{ pos.ctrader_id or '' }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}" data-sl="{{ pos.sl_price if pos.sl_price is not none else '' }}" data-tp="{{ pos.tp_price if pos.tp_price is not none else '' }}"{% if pos.bot_id == 'manual' %} disabled title="Manual position: no bot owns it - set its SL/TP in cTrader"{% elif not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - set it in cTrader"{% endif %} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>
+                                            <button class="log-btn action-close-pos" data-id="{{ pos.id }}" data-bot="{{ pos.bot_id }}" data-symbol="{{ pos.symbol }}" data-side="{{ pos.side }}" data-volume="{{ pos.volume }}" data-live="{{ '1' if pos.account_type == 'live' else '0' }}"{% if pos.bot_id == 'manual' %} disabled title="Manual position: no bot owns it - close it in cTrader"{% elif not pos.ctrader_id %} disabled title="No cTrader id recorded for this position - close it in cTrader"{% endif %} style="background:rgba(229,57,53,0.15); color:var(--loss);">Close</button>
                                         </td>
                                     </tr>
                                     {% else %}
@@ -430,7 +444,7 @@
                                         <td class="td-mono">{{ trade.exit_price }}</td>
                                         <td class="td-sltp">{{ sltp_line('SL', trade.sl_price, none, trade.sl_pips) }}{{ sltp_line('TP', trade.tp_price, none, trade.tp_pips) }}</td>
                                         <td class="{% if trade.pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %} font-bold">
-                                            {% if trade.pnl > 0 %}+{% endif %}${{ trade.pnl }}
+                                            {{ trade.pnl|money(account_currencies.get(trade.account_id) or currency, signed=true) }}
                                         </td>
                                         <td class="td-reason">{{ close_reason_chip(trade.close_reason) }}</td>
                                         <td class="td-times">
@@ -486,7 +500,10 @@
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="crown" class="kpi-icon text-amber"></i> Top Performer</div>
                         <div id="lb-top-performer" class="kpi-value font-bold" style="color: #fbbf24; font-size: 0.95rem;">
-                            {% if leaderboard and leaderboard.top_performer %}
+                            {% if leaderboard and leaderboard.top_performers and leaderboard.top_performers|length > 1 %}
+                                {# mixed currencies: a top bot per currency #}
+                                {% for t in leaderboard.top_performers %}{{ t.bot_name }} ({{ t.composite_score }}/100) · {{ t.currency }}{% if not loop.last %} | {% endif %}{% endfor %}
+                            {% elif leaderboard and leaderboard.top_performer %}
                                 {{ leaderboard.top_performer.bot_name }} ({{ leaderboard.top_performer.composite_score }}/100)
                             {% else %}
                                 N/A
@@ -501,9 +518,17 @@
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="dollar-sign" class="kpi-icon text-green"></i> Fleet Net PnL</div>
-                        <div id="lb-fleet-pnl" class="kpi-value font-bold kpi-value--mono {% if leaderboard and leaderboard.fleet_total_pnl_usd >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">
-                            ${{ "%.2f"|format(leaderboard.fleet_total_pnl_usd if leaderboard else 0) }}
+                        {# One line per currency when the ranking's trades are in several (renderLeaderboard redraws it the same way) #}
+                        {% set fleet_lines = (leaderboard.fleet_pnl_by_currency if leaderboard else none) or [] %}
+                        {% if fleet_lines|length > 1 %}
+                        <div id="lb-fleet-pnl" class="kpi-value kpi-value--split font-bold kpi-value--mono">{% for m in fleet_lines %}<span class="kpi-ccy-line {% if m.total_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{{ m.total_pnl|money(m.currency) }}</span>{% endfor %}</div>
+                        {% else %}
+                        {% set fleet_pnl = (leaderboard.fleet_total_pnl_usd if leaderboard else 0) or 0 %}
+                        {% set fleet_ccy = (leaderboard.currency if leaderboard else none) or currency %}
+                        <div id="lb-fleet-pnl" class="kpi-value font-bold kpi-value--mono {% if fleet_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">
+                            {{ fleet_pnl|money(fleet_ccy) }}
                         </div>
+                        {% endif %}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="cpu" class="kpi-icon text-blue"></i> Total Tracked Bots</div>
@@ -522,7 +547,7 @@
                         </div>
                         <div class="lb-toolbar">
                             <div class="news-btn-group" id="lb-tab-group" role="group" aria-label="Ranking basis">
-                                <button type="button" class="news-filter-btn active" data-lb-tab="usd" aria-pressed="true" title="Scores Net P&amp;L in account currency: bigger lots score higher for the same edge">USD P&amp;L</button>
+                                <button type="button" class="news-filter-btn active" data-lb-tab="usd" aria-pressed="true" title="Scores Net P&amp;L in account currency: bigger lots score higher for the same edge"><span class="ccy-code">{{ currency or "Net" }}</span> P&amp;L</button>
                                 <button type="button" class="news-filter-btn" data-lb-tab="lot" aria-pressed="false" title="Scores every closed trade over the risk it took (lots × stop distance): position size drops out">Lot-Neutral</button>
                             </div>
                             <div class="lb-period">
@@ -726,7 +751,7 @@
                         <label style="display:block; font-size:0.75rem; color:var(--text-muted); margin-bottom:4px;">Take profit price</label>
                         <input type="number" id="sltp-tp" class="log-input" step="any" min="0" inputmode="decimal" style="width:100%; margin-bottom:10px;">
                         <p class="td-dim" style="font-size:0.72rem; line-height:1.5; margin:0 0 12px;">
-                            Blank leaves that level unchanged. The closing bot checks the side against the live quote;
+                            Blank leaves that level unchanged. The position's own bot applies it, checking the side against the live quote;
                             its own break-even/trailing may move the stop again afterwards.
                         </p>
                         <div id="sltp-modal-msg" style="font-size:0.75rem; min-height:1.2em; margin-bottom:10px;"></div>
@@ -865,7 +890,7 @@
                                         <th>Layer</th>
                                         <th>Scope</th>
                                         <th>Today (closed + open risk)</th>
-                                        <th style="width:130px;">Limit ($)</th>
+                                        <th style="width:130px;">Limit (<span id="risk-ccy">{{ currency or "" }}</span>)</th>
                                         <th style="width:70px;">Enabled</th>
                                         <th style="width:110px;">Status</th>
                                     </tr>
@@ -1299,7 +1324,7 @@
                 // by Close / Close & Stop (they expire), and its own pause guard never hears of a Pause.
                 const lastPoll = (b.last_poll_age_s === null || b.last_poll_age_s === undefined)
                     ? 'since the service started' : `for ${b.last_poll_age_s} s`;
-                const notPollingTitle = `No command poll from bot_id "${b.bot_id}" ${lastPoll}. Close and Close & Stop can't reach this bot and Pause may not stop its entries. Usual causes: still logging in, an .algo built before the command poll, CommandPollMs=0, or the bot reports a BotId other than this container's --BotId.`;
+                const notPollingTitle = `No command poll from bot_id "${b.bot_id}" ${lastPoll}. Close, SL/TP and Close & Stop can't reach this bot (the dashboard refuses them: use cTrader) and Pause may not stop its entries. Usual causes: still logging in, an .algo built before the command poll, CommandPollMs=0, or the bot reports a BotId other than this container's --BotId.`;
                 const notPollingHtml = (isRunning && !b.polling)
                     ? ` <span class="badge" style="background:rgba(229,57,53,0.12); color:var(--loss);" title="${escapeHtml(notPollingTitle)}">NOT POLLING</span>`
                     : '';
@@ -1661,9 +1686,17 @@
             return acct.containers.length ? acct.containers[0] : null;
         }
 
+        // The risk screen has its own account picker: its money is in that account's currency.
+        function riskCurrency() {
+            const acct = riskAccount();
+            const map = typeof ACCOUNT_CURRENCY !== 'undefined' ? ACCOUNT_CURRENCY : {};
+            if (acct && map[acct.account_id]) return map[acct.account_id];
+            return typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD';
+        }
+
         function riskMoneyHtml(v) {
             const n = Number(v) || 0;
-            return `<span style="color:var(${n < 0 ? "--loss" : "--profit"});">${formatMoney(n)}</span>`;
+            return `<span style="color:var(${n < 0 ? "--loss" : "--profit"});">${formatMoney(n, {currency: riskCurrency()})}</span>`;
         }
 
         function riskStatusHtml(limit, used) {
@@ -1684,6 +1717,8 @@
             if (riskData.accounts.some(a => a.account_id === chosen)) sel.value = chosen;
             sel.style.display = riskData.accounts.length > 1 ? "" : "none";
             const acct = riskAccount();
+            const riskCcyEl = document.getElementById("risk-ccy");
+            if (riskCcyEl) riskCcyEl.textContent = riskCurrency() || "";
 
             if (!riskEditing) {
                 document.getElementById("risk-tbody").innerHTML = riskData.limits.map((l, i) => `
@@ -1702,9 +1737,9 @@
                 const usedCell = document.getElementById(`risk-used-${i}`);
                 if (usedCell) {
                     usedCell.innerHTML = used
-                        ? `${riskMoneyHtml(used.total)}<div class="td-dim" style="font-size:0.7rem;">closed ${formatMoney(used.closed)} · open risk ${formatMoney(used.open_risk)}${
+                        ? `${riskMoneyHtml(used.total)}<div class="td-dim" style="font-size:0.7rem;">closed ${formatMoney(used.closed, {currency: riskCurrency()})} · open risk ${formatMoney(used.open_risk, {currency: riskCurrency()})}${
                               l.scope === "container" ? ` · ${escapeHtml(used.bot_id)}` : ""}</div>`
-                        : '<span class="td-dim">$0.00</span>';
+                        : `<span class="td-dim">${formatMoney(0, {currency: riskCurrency()})}</span>`;
                 }
                 const statusCell = document.getElementById(`risk-status-${i}`);
                 if (statusCell) statusCell.innerHTML = riskStatusHtml(l, used);
@@ -1778,36 +1813,93 @@
             }, 10000);
         });
 
-        function formatMoney(v) {
-            if (v === null || v === undefined) return "$0.00";
+        // The currency of the money on screen: the selected scope's account currency, as the
+        // cBots report it (USD until one does). null: the scope mixes currencies, so its sums are
+        // shown as bare numbers. var, not let: renderers may run before this line is reached.
+        var displayCurrency = {{ currency|tojson }};
+        var ACCOUNT_CURRENCY = {{ account_currencies|tojson }};
+
+        // Money in the account's currency: "¥151,832", "-$12.30". opts.signed puts "+" before a
+        // gain, opts.compact writes 1.5k for chart axes, opts.currency overrides displayCurrency.
+        // Mirrors format_money in app/dashboard.py, which renders the first paint.
+        function formatMoney(v, opts) {
+            const o = opts || {};
+            const ccy = 'currency' in o ? o.currency : (typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD');
             const n = Number(v) || 0;
-            const sign = n < 0 ? "-$" : "$";
-            return `${sign}${Math.abs(n).toFixed(2)}`;
+            let symbol = '', decimals = 2;
+            if (ccy) {
+                try {
+                    const f = new Intl.NumberFormat('en-US', {style: 'currency', currency: ccy});
+                    symbol = (f.formatToParts(0).find(p => p.type === 'currency') || {}).value || ccy;
+                    decimals = f.resolvedOptions().maximumFractionDigits;
+                } catch (e) { symbol = ccy; }
+                if (/^[A-Z]{3}$/.test(symbol)) symbol += '\u00a0';
+            }
+            const abs = Math.abs(n);
+            const digits = o.compact ? 0 : decimals;
+            const text = o.compact && abs >= 1000
+                ? `${(abs / 1000).toFixed(abs >= 10000 ? 0 : 1)}k`
+                : abs.toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits});
+            const sign = !/[1-9]/.test(text) ? '' : (n < 0 ? '-' : (o.signed && n > 0 ? '+' : ''));
+            return `${sign}${symbol}${text}`;
+        }
+
+        // The currency of one row's money (a position, a trade): its own account's. A scope mixing
+        // currencies has no displayCurrency, but each of its rows still has one.
+        function rowCurrency(accountId) {
+            const map = typeof ACCOUNT_CURRENCY !== 'undefined' ? ACCOUNT_CURRENCY : {};
+            if (accountId && map[accountId]) return map[accountId];
+            return typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD';
+        }
+
+        // Switch the money on screen to another currency (null: mixed) and relabel its captions.
+        function setDisplayCurrency(ccy) {
+            displayCurrency = ccy;
+            document.querySelectorAll('.ccy-code').forEach(el => { el.textContent = ccy || 'Net'; });
+        }
+        // A money KPI card: one figure in the scope's currency, or, when the scope's accounts are
+        // in different currencies (`lines` has an entry per currency), one line per currency:
+        // adding yen to dollars gives a number in no unit. opts.signed colours and signs P&L.
+        // Mirrors the money_kpi macro, which renders the first paint.
+        function renderMoneyKpi(el, value, lines, key, opts) {
+            if (!el) return;
+            const signed = !!(opts && opts.signed);
+            const mono = el.classList.contains('kpi-value--mono') ? ' kpi-value--mono' : '';
+            if (Array.isArray(lines) && lines.length > 1) {
+                el.className = `kpi-value kpi-value--split${mono}`;
+                el.innerHTML = lines.map(m => {
+                    const v = Number(m[key]) || 0;
+                    return `<span class="kpi-ccy-line${signed ? ' ' + pnlClass(v) : ''}">${escapeHtml(formatMoney(v, {currency: m.currency, signed}))}</span>`;
+                }).join('');
+                return;
+            }
+            el.className = `kpi-value${mono}${signed ? ' ' + pnlClass(value) : ''}`;
+            el.textContent = formatMoney(value, {signed});
         }
         function pnlClass(v){return Number(v)>=0?'kpi-value--profit':'kpi-value--loss'}
         function accountBadge(t){return t==='live'?'<span class="badge badge--live"><span class="badge-dot"></span>LIVE</span>':'<span class="badge badge--demo"><span class="badge-dot"></span>DEMO</span>'}
         function sideChip(s){const c=s==='BUY'?'side-chip--buy':'side-chip--sell';return `<span class="side-chip ${c}">${escapeHtml(s)}</span>`}
         // Single renderer for the P&L cell, shared by the row builder and the live tick handler.
         // Only the broker's own figure is shown; a missing one reads as "—" rather than a guess.
-        function pnlCellHtml(pnl, pips){
+        function pnlCellHtml(pnl, pips, ccy){
             if(pnl===null||pnl===undefined){
                 return '<span class="td-dim" title="broker-reported P&L arrives with the bot\'s next snapshot">—</span>';
             }
             const v=Number(pnl)||0, p=Number(pips)||0;
             const cls=v>=0?'pnl-chip--profit':'pnl-chip--loss';
-            return `<span class="pnl-chip ${cls}">${v>0?'+':''}$${v.toFixed(2)} (${p>0?'+':''}${p.toFixed(1)}p)</span>`;
+            return `<span class="pnl-chip ${cls}">${formatMoney(v, ccy === undefined ? {signed: true} : {signed: true, currency: ccy})} (${p>0?'+':''}${p.toFixed(1)}p)</span>`;
         }
         function escapeHtml(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
         // One SL or TP line: the price plus the bot's P&L estimate at it. Rows written before
         // prices were recorded fall back to the entry-time pip distance. noTp: the bot has taken
         // the TP off (a trailed runner), so the trade exits only at its stop. Mirrors the sltp_line macro.
-        function sltpLineHtml(tag, price, pnl, pips, noTp){
+        function sltpLineHtml(tag, price, pnl, pips, noTp, ccy){
             let body;
             if(price){
                 body=`<span class="td-mono">${escapeHtml(price)}</span>`;
                 if(pnl!==null&&pnl!==undefined){
                     const v=Number(pnl)||0;
-                    body+=` <span class="${v>=0?'pnl-positive':'pnl-negative'}">${v>0?'+':(v<0?'-':'')}$${Math.abs(v).toFixed(2)}</span>`;
+                    body+=` <span class="${v>=0?'pnl-positive':'pnl-negative'}">${formatMoney(v, ccy === undefined ? {signed: true} : {signed: true, currency: ccy})}</span>`;
                     if(tag==='SL'&&v>0){
                         body+=noTp
                             ? '<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>'
@@ -1823,10 +1915,10 @@
             }
             return `<div class="sltp-line"><span class="sltp-tag">${tag}</span>${body}</div>`;
         }
-        function sltpCellHtml(o, withPnl){
+        function sltpCellHtml(o, withPnl, ccy){
             const noTp=withPnl&&!!o.no_tp;
-            return sltpLineHtml('SL', o.sl_price, withPnl?o.sl_pnl:null, o.sl_pips, noTp)
-                 + sltpLineHtml('TP', o.tp_price, withPnl?o.tp_pnl:null, o.tp_pips, noTp);
+            return sltpLineHtml('SL', o.sl_price, withPnl?o.sl_pnl:null, o.sl_pips, noTp, ccy)
+                 + sltpLineHtml('TP', o.tp_price, withPnl?o.tp_pnl:null, o.tp_pips, noTp, ccy);
         }
         // Mirrors the Recent Trades "Open / Close" cell: entry on one line, exit plus time in trade on the next.
         function tradeTimesHtml(t){
@@ -1921,105 +2013,133 @@
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({type: 'subscribe', account_id: selectedAccountId, mode: currentMode}));
             }
-            refreshDashboardData();
+            await refreshDashboardData();  // sets the scope's currency before the leaderboard redraws
             fetchLeaderboard();
         });
 
         let rawDailyHistory = {{ pnl_history | tojson }};
         let initialExposure = {{ exposure | tojson }};
 
+        // Daily P&L as chart series, one per account currency. A scope whose accounts are in
+        // different currencies gets one series per currency, each on its own axis, instead of a
+        // sum adding yen to dollars; any other scope keeps its one series.
+        const CCY_SERIES_COLORS = ['#38bdf8', '#f59e0b', '#a78bfa', '#34d399'];
+        function dailyPnlSeries(h) {
+            const codes = new Set();
+            h.forEach(d => Object.keys(d.by_currency || {}).forEach(c => codes.add(c)));
+            const sorted = [...codes].sort();
+            if (sorted.length <= 1) {
+                const ccy = sorted.length ? sorted[0] : (typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD');
+                return [{ccy, values: h.map(d => d.pnl || 0)}];
+            }
+            return sorted.map(ccy => ({ccy, values: h.map(d => (d.by_currency || {})[ccy] || 0)}));
+        }
+        // One y axis per currency: the first ('y', Chart.js's own) on the left, the next on the right.
+        function moneyAxisId(i) { return i ? `y${i}` : 'y'; }
+        function moneyScales(series, beginAtZero) {
+            const scales = { x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } } };
+            series.forEach((s, i) => {
+                scales[moneyAxisId(i)] = {
+                    beginAtZero,
+                    position: i % 2 ? 'right' : 'left',
+                    grid: i ? { display: false } : { color: 'rgba(64,64,64,0.3)' },
+                    ticks: { color: '#a0a0a0', callback: v => formatMoney(v, {compact: true, currency: s.ccy}) },
+                };
+            });
+            return scales;
+        }
+        function moneyChartPlugins(series) {
+            return {
+                legend: { display: series.length > 1, labels: { color: '#a0a0a0' } },
+                tooltip: {
+                    backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0',
+                    callbacks: { label: ctx => `${ctx.dataset.label}: ${formatMoney(ctx.parsed.y, {currency: ctx.dataset.ccy})}` },
+                },
+            };
+        }
+        function dailyPnlDatasets(series) {
+            const multi = series.length > 1;
+            return series.map((s, i) => ({
+                label: multi ? `Daily P&L (${s.ccy})` : 'Daily P&L',
+                ccy: s.ccy,
+                yAxisID: moneyAxisId(i),
+                data: s.values,
+                // One colour per currency when there are several, else green/red by the day's sign
+                backgroundColor: multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length] + '99'
+                    : s.values.map(v => v >= 0 ? 'rgba(125,189,30,0.6)' : 'rgba(229,57,53,0.6)'),
+                borderColor: multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length]
+                    : s.values.map(v => v >= 0 ? 'rgba(125,189,30,1)' : 'rgba(229,57,53,1)'),
+                borderWidth: 1,
+                borderRadius: 2
+            }));
+        }
+        function equityDatasets(series) {
+            const multi = series.length > 1;
+            return series.map((s, i) => {
+                const color = multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length] : '#38bdf8';
+                let cum = 0;
+                return {
+                    label: multi ? `Cumulative P&L (${s.ccy})` : 'Cumulative Equity',
+                    ccy: s.ccy,
+                    yAxisID: moneyAxisId(i),
+                    data: s.values.map(v => { cum += (v || 0); return parseFloat(cum.toFixed(2)); }),
+                    borderColor: color,
+                    backgroundColor: multi ? 'transparent' : 'rgba(56, 189, 248, 0.12)',
+                    fill: !multi,
+                    tension: 0.25,
+                    borderWidth: 2,
+                    pointRadius: 3,
+                    pointBackgroundColor: color
+                };
+            });
+        }
+
         // 1. Daily P&L Bar Chart
+        const initialPnlSeries = dailyPnlSeries(rawDailyHistory);
         const pnlCtx = document.getElementById('pnl-chart').getContext('2d');
         const pnlChart = new Chart(pnlCtx, {
             type: 'bar',
             data: {
                 labels: rawDailyHistory.map(d=>d.date),
-                datasets: [{
-                    label: 'Daily P&L',
-                    data: rawDailyHistory.map(d=>d.pnl),
-                    backgroundColor: rawDailyHistory.map(d=>d.pnl>=0?'rgba(125,189,30,0.6)':'rgba(229,57,53,0.6)'),
-                    borderColor: rawDailyHistory.map(d=>d.pnl>=0?'rgba(125,189,30,1)':'rgba(229,57,53,1)'),
-                    borderWidth: 1,
-                    borderRadius: 2
-                }]
+                datasets: dailyPnlDatasets(initialPnlSeries)
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false },
-                    tooltip: { backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0' }
-                },
-                scales: {
-                    y: { beginAtZero: true, grid: { color: 'rgba(64,64,64,0.3)' }, ticks: { color: '#a0a0a0', callback: v => '$' + v } },
-                    x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } }
-                }
+                plugins: moneyChartPlugins(initialPnlSeries),
+                scales: moneyScales(initialPnlSeries, true)
             }
         });
 
         // 2. Cumulative Equity Curve Line Chart
         const equityCtx = document.getElementById('equity-chart').getContext('2d');
-        let cumInit = 0;
-        const cumInitData = rawDailyHistory.map(d => { cumInit += (d.pnl || 0); return parseFloat(cumInit.toFixed(2)); });
         const equityChart = new Chart(equityCtx, {
             type: 'line',
             data: {
                 labels: rawDailyHistory.map(d=>d.date),
-                datasets: [{
-                    label: 'Cumulative Equity',
-                    data: cumInitData,
-                    borderColor: '#38bdf8',
-                    backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                    fill: true,
-                    tension: 0.25,
-                    borderWidth: 2,
-                    pointRadius: 3,
-                    pointBackgroundColor: '#38bdf8'
-                }]
+                datasets: equityDatasets(initialPnlSeries)
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false },
-                    tooltip: { backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0' }
-                },
-                scales: {
-                    y: { beginAtZero: false, grid: { color: 'rgba(64,64,64,0.3)' }, ticks: { color: '#a0a0a0', callback: v => '$' + v } },
-                    x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } }
-                }
+                plugins: moneyChartPlugins(initialPnlSeries),
+                scales: moneyScales(initialPnlSeries, false)
             }
         });
 
         function updatePnlChart(h) {
             rawDailyHistory = h;
-            // Update Daily Bar Chart
+            const series = dailyPnlSeries(h);
             pnlChart.data.labels = h.map(d=>d.date);
-            pnlChart.data.datasets = [{
-                label: 'Daily P&L',
-                data: h.map(d=>d.pnl),
-                backgroundColor: h.map(d=>d.pnl>=0?'rgba(125,189,30,0.6)':'rgba(229,57,53,0.6)'),
-                borderColor: h.map(d=>d.pnl>=0?'rgba(125,189,30,1)':'rgba(229,57,53,1)'),
-                borderWidth: 1,
-                borderRadius: 2
-            }];
+            pnlChart.data.datasets = dailyPnlDatasets(series);
+            pnlChart.options.plugins = moneyChartPlugins(series);
+            pnlChart.options.scales = moneyScales(series, true);
             pnlChart.update();
 
-            // Update Cumulative Equity Chart
-            let cum = 0;
-            const cumData = h.map(d => { cum += (d.pnl || 0); return parseFloat(cum.toFixed(2)); });
             equityChart.data.labels = h.map(d=>d.date);
-            equityChart.data.datasets = [{
-                label: 'Cumulative Equity',
-                data: cumData,
-                borderColor: '#38bdf8',
-                backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                fill: true,
-                tension: 0.25,
-                borderWidth: 2,
-                pointRadius: 3,
-                pointBackgroundColor: '#38bdf8'
-            }];
+            equityChart.data.datasets = equityDatasets(series);
+            equityChart.options.plugins = moneyChartPlugins(series);
+            equityChart.options.scales = moneyScales(series, false);
             equityChart.update();
         }
 
@@ -2147,19 +2267,19 @@
             // Account equity/balance ride on the tick: a manual position can move them with no
             // trade event, and the KPI card must not wait for the next full summary broadcast.
             if (tick.equity !== undefined && tick.equity !== null) {
-                let eq = null, bal = null;
+                let eq = null, bal = null, lines = null;
                 if (tick.account_id && tick.account_id === selectedAccountId) {
                     eq = tick.equity;
                     bal = tick.balance;
                 } else if (tick.scope_equity && tick.scope_equity[selectedAccountId] !== undefined) {
                     eq = tick.scope_equity[selectedAccountId];
                     bal = tick.scope_balance ? tick.scope_balance[selectedAccountId] : null;
+                    lines = tick.scope_money ? tick.scope_money[selectedAccountId] : null;
                 }
                 if (eq !== null && eq !== undefined) {
-                    const eC = document.getElementById('account-equity');
-                    if (eC) eC.textContent = formatMoney(eq);
-                    const bC = document.getElementById('account-balance');
-                    if (bC && bal !== null && bal !== undefined) bC.textContent = formatMoney(bal);
+                    renderMoneyKpi(document.getElementById('account-equity'), eq, lines, 'equity');
+                    if (bal !== null && bal !== undefined)
+                        renderMoneyKpi(document.getElementById('account-balance'), bal, lines, 'balance');
                 }
             }
             if (typeof onLiveTickForTradingView === 'function') {
@@ -2195,12 +2315,12 @@
                     // open, so the chip stays live without the server rebuilding positions.
                     if (tick.pnl !== undefined && tick.pnl !== null) {
                         const pnlCell = tr.querySelector('.td-pnl-live');
-                        if (pnlCell) pnlCell.innerHTML = pnlCellHtml(tick.pnl, tick.pips);
+                        if (pnlCell) pnlCell.innerHTML = pnlCellHtml(tick.pnl, tick.pips, rowCurrency(tr.dataset.account));
                     }
                     // Trailing / break-even stop moves show up here between bar snapshots.
                     if (tick.levels) {
                         const sltpCell = tr.querySelector('.td-sltp');
-                        if (sltpCell) sltpCell.innerHTML = sltpCellHtml(tick.levels, true);
+                        if (sltpCell) sltpCell.innerHTML = sltpCellHtml(tick.levels, true, rowCurrency(tr.dataset.account));
                     }
                 }
             });
@@ -2242,14 +2362,15 @@
             }
         }
         function updateDashboard(summary,positions){
+            if (summary && 'currency' in summary && typeof setDisplayCurrency === 'function') setDisplayCurrency(summary.currency);
             latestDashboardPositions = positions || [];
             if (typeof isTvViewActive === 'function' && isTvViewActive()) {
                 if (typeof renderTvSymbolRibbon === 'function') renderTvSymbolRibbon();
                 if (typeof updateTvModalPositionStrip === 'function') updateTvModalPositionStrip();
             }
             document.getElementById('open-positions').textContent=summary.open_positions;
-            const dEl=document.getElementById('daily-pnl');dEl.textContent=formatMoney(summary.daily_pnl);dEl.className=`kpi-value ${pnlClass(summary.daily_pnl)}`;
-            const tEl=document.getElementById('total-pnl');tEl.textContent=formatMoney(summary.total_pnl);tEl.className=`kpi-value ${pnlClass(summary.total_pnl)}`;
+            renderMoneyKpi(document.getElementById('daily-pnl'), summary.daily_pnl, summary.money_by_currency, 'daily_pnl', {signed: true});
+            renderMoneyKpi(document.getElementById('total-pnl'), summary.total_pnl, summary.money_by_currency, 'total_pnl', {signed: true});
             document.getElementById('win-rate').textContent=`${summary.win_rate}%`;
             const pfEl=document.getElementById('profit-factor');
             if(pfEl){
@@ -2266,9 +2387,8 @@
             document.getElementById('last-updated').textContent=new Date().toLocaleTimeString();
             const isMultiAcc = (selectedAccountId === 'demo' || selectedAccountId === 'live' || selectedAccountId === 'all');
             document.querySelectorAll('.col-account').forEach(el => { isMultiAcc ? el.classList.remove('hidden') : el.classList.add('hidden') });
-            const bC=document.getElementById('account-balance'),eC=document.getElementById('account-equity');
-            if(bC)bC.textContent=formatMoney(summary.account_balance||0);
-            if(eC)eC.textContent=formatMoney(summary.account_equity||0);
+            renderMoneyKpi(document.getElementById('account-balance'), summary.account_balance||0, summary.money_by_currency, 'balance');
+            renderMoneyKpi(document.getElementById('account-equity'), summary.account_equity||0, summary.money_by_currency, 'equity');
             
             const posCountEl = document.getElementById('active-pos-count');
             if (posCountEl) posCountEl.textContent = positions.length ? `${positions.length} Open` : '0 Open';
@@ -2280,9 +2400,10 @@
                 tb.innerHTML=positions.map(p=>{
                     const curPrice = (p.current_price !== undefined && p.current_price !== null) ? p.current_price : p.entry_price;
                     const priceAge = (typeof p.price_age_seconds === 'number') ? `<span class="td-dim" title="price from the bot's last snapshot"> ·${Math.floor(p.price_age_seconds/60)}m</span>` : '';
-                    const pnlCell = pnlCellHtml(p.unrealized_pnl, p.unrealized_pnl_pips);
+                    const ccy = rowCurrency(p.account_id);
+                    const pnlCell = pnlCellHtml(p.unrealized_pnl, p.unrealized_pnl_pips, ccy);
                     
-                    return `<tr data-bot="${escapeHtml(p.bot_id||'')}" data-id="${p.id}" data-ctrader-id="${p.ctrader_id||''}">
+                    return `<tr data-bot="${escapeHtml(p.bot_id||'')}" data-id="${p.id}" data-ctrader-id="${p.ctrader_id||''}" data-account="${escapeHtml(p.account_id||'')}">
                         <td class="col-account account-cell ${ah}">${accountBadge(p.account_type)}<span class="account-name">${escapeHtml(p.account_label||'')}</span></td>
                         <td>${botBadge(p.bot_id)}</td>
                         <td class="td-mono font-bold td-symbol-chartable" data-symbol="${escapeHtml(p.symbol)}" title="Xem chart TradingView realtime">${escapeHtml(p.symbol)} <i data-lucide="line-chart" class="symbol-chart-icon"></i></td>
@@ -2290,7 +2411,7 @@
                         <td>${escapeHtml(p.volume)}L</td>
                         <td class="td-mono">${escapeHtml(p.entry_price)}</td>
                         <td class="td-mono td-current-price">${escapeHtml(curPrice)}${priceAge}</td>
-                        <td class="td-sltp">${sltpCellHtml(p, true)}</td>
+                        <td class="td-sltp">${sltpCellHtml(p, true, ccy)}</td>
                         <td class="td-pnl-live">${pnlCell}</td>
                         <td class="td-dim">${escapeHtml(p.entry_time)}</td>
                         <td class="td-actions">${levelsButtonHtml(p)}${closeButtonHtml(p)}</td>
@@ -2310,21 +2431,29 @@
             expired: 'The bot did not pick up the command within 15 s - it may be stuck or running an old build. Close the position in cTrader.',
             unconfirmed: 'The bot received the command but never reported back. Check the position in cTrader.',
         };
+        const LEVELS_FAILURE_TEXT = {
+            expired: 'The bot did not pick up the change within 15 s - it may be stuck or running an old build. Set the levels in cTrader.',
+            unconfirmed: 'The bot received the change but never reported back. Check the position in cTrader.',
+        };
         function commandFailureText(cmd) {
             return COMMAND_FAILURE_TEXT[cmd.status] || `Close failed: ${cmd.message || cmd.status}`;
         }
         function closeButtonHtml(p) {
             const closing = closingPositions.has(String(p.id));
+            const manual = p.bot_id === 'manual';
             const noId = !p.ctrader_id;
-            const title = noId ? ' title="No cTrader id recorded for this position - close it in cTrader"' : '';
-            return `<button class="log-btn action-close-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-volume="${escapeHtml(p.volume)}" data-live="${p.account_type==='live'?'1':'0'}"${(noId||closing)?' disabled':''}${title} style="background:rgba(229,57,53,0.15); color:var(--loss);">${closing?'Closing…':'Close'}</button>`;
+            const title = manual ? ' title="Manual position: no bot owns it - close it in cTrader"'
+                : noId ? ' title="No cTrader id recorded for this position - close it in cTrader"' : '';
+            return `<button class="log-btn action-close-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-volume="${escapeHtml(p.volume)}" data-live="${p.account_type==='live'?'1':'0'}"${(manual||noId||closing)?' disabled':''}${title} style="background:rgba(229,57,53,0.15); color:var(--loss);">${closing?'Closing…':'Close'}</button>`;
         }
         function levelsButtonHtml(p) {
+            const manual = p.bot_id === 'manual';
             const noId = !p.ctrader_id;
-            const title = noId ? ' title="No cTrader id recorded for this position - set it in cTrader"' : '';
+            const title = manual ? ' title="Manual position: no bot owns it - set its SL/TP in cTrader"'
+                : noId ? ' title="No cTrader id recorded for this position - set it in cTrader"' : '';
             const sl = (p.sl_price === null || p.sl_price === undefined) ? '' : p.sl_price;
             const tp = (p.tp_price === null || p.tp_price === undefined) ? '' : p.tp_price;
-            return `<button class="log-btn action-sltp-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-ctrader-id="${p.ctrader_id||''}" data-live="${p.account_type==='live'?'1':'0'}" data-sl="${escapeHtml(String(sl))}" data-tp="${escapeHtml(String(tp))}"${noId?' disabled':''}${title} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>`;
+            return `<button class="log-btn action-sltp-pos" data-id="${p.id}" data-bot="${escapeHtml(p.bot_id||'')}" data-symbol="${escapeHtml(p.symbol||'')}" data-side="${escapeHtml(p.side||'')}" data-ctrader-id="${p.ctrader_id||''}" data-live="${p.account_type==='live'?'1':'0'}" data-sl="${escapeHtml(String(sl))}" data-tp="${escapeHtml(String(tp))}"${(manual||noId)?' disabled':''}${title} style="background:rgba(56,139,253,0.15); color:var(--accent-bright); margin-right:4px;">SL/TP</button>`;
         }
 
         // --- Set SL/TP on one open position ---
@@ -2380,10 +2509,10 @@
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) throw new Error(data.message || `HTTP ${res.status}`);
-                msg.textContent = `Queued via ${data.bot_id}; waiting for the bot…`;
+                msg.textContent = `Queued for ${data.bot_id}; waiting for the bot…`;
                 const cmd = await waitForBotCommand(data.command_id);
                 if (cmd.status !== 'done') {
-                    const reason = COMMAND_FAILURE_TEXT[cmd.status]
+                    const reason = LEVELS_FAILURE_TEXT[cmd.status]
                         || (cmd.message ? `SL/TP failed: ${cmd.message}` : `SL/TP failed: ${cmd.status}`);
                     throw new Error(reason);
                 }
@@ -2451,14 +2580,16 @@
                 const res = await fetch('/api/dashboard/sessions');
                 if (!res.ok) return;
                 const s = await res.json();
-                const setPill = (id, active) => {
+                const setPill = (id, sess) => {
                     const el = document.getElementById(id);
-                    if (el) el.className = `session-pill ${active ? 'session-pill--active' : ''}`;
+                    if (!el) return;
+                    el.className = `session-pill ${sess.active ? 'session-pill--active' : ''}`;
+                    el.title = `${sess.name}: ${sess.hours}`;
                 };
-                setPill('sess-sydney', s.sessions.sydney.active);
-                setPill('sess-tokyo', s.sessions.tokyo.active);
-                setPill('sess-london', s.sessions.london.active);
-                setPill('sess-ny', s.sessions.new_york.active);
+                setPill('sess-sydney', s.sessions.sydney);
+                setPill('sess-tokyo', s.sessions.tokyo);
+                setPill('sess-london', s.sessions.london);
+                setPill('sess-ny', s.sessions.new_york);
 
                 const kzBanner = document.getElementById('kz-banner');
                 const kzTitle = document.getElementById('kz-title');
@@ -2500,7 +2631,7 @@
                     <td class="td-mono">${escapeHtml(t.entry_price)}</td>
                     <td class="td-mono">${escapeHtml(t.exit_price)}</td>
                     <td class="td-sltp">${sltpCellHtml(t, false)}</td>
-                    <td class="${Number(t.pnl)>=0?'pnl-positive':'pnl-negative'} font-bold">${Number(t.pnl)>0?'+':''}${formatMoney(t.pnl)}</td>
+                    <td class="${Number(t.pnl)>=0?'pnl-positive':'pnl-negative'} font-bold">${formatMoney(t.pnl, {signed: true, currency: rowCurrency(t.account_id)})}</td>
                     <td class="td-reason">${closeReasonHtml(t.close_reason)}</td>
                     <td class="td-times">${tradeTimesHtml(t)}</td>
                 </tr>`).join('');
@@ -2963,11 +3094,23 @@
             }
         }
 
+        // A money ranking whose rows are in different currencies (a JPY and a USD account) sorts
+        // within each currency: a P&L in yen does not compare with one in dollars.
+        function lbCurrencyGroup(a, b) {
+            if ((a.currency || null) === (b.currency || null)) return 0;
+            if (!a.currency) return 1;
+            if (!b.currency) return -1;
+            return String(a.currency).localeCompare(String(b.currency));
+        }
+
         function lbSortedRows(rows, tab) {
             const sort = lbSorts[tab];
             if (!sort) return rows;
             const dir = sort.dir === 'asc' ? 1 : -1;
+            const byCurrency = tab === 'usd' && new Set(rows.map(r => r.currency || null)).size > 1;
             return rows.slice().sort((a, b) => {
+                const group = byCurrency ? lbCurrencyGroup(a, b) : 0;
+                if (group) return group;
                 const av = lbSortValue(a, sort.key);
                 const bv = lbSortValue(b, sort.key);
                 if (av === null || bv === null) {
@@ -3034,10 +3177,14 @@
             const rangeNote = document.getElementById('lb-range-note');
             if (rangeNote) rangeNote.hidden = data.includes_open_positions !== false;
             const lot = data.lot_neutral || { top_performer: null, rankings: [] };
-            const top = lbTab === 'lot' ? lot.top_performer : data.top_performer;
+            // The money ranking of a scope mixing currencies has a top bot per currency
+            const tops = lbTab === 'lot' ? (lot.top_performer ? [lot.top_performer] : [])
+                : (data.top_performers || (data.top_performer ? [data.top_performer] : []));
             const topPerfEl = document.getElementById('lb-top-performer');
             if (topPerfEl) {
-                topPerfEl.textContent = top ? `${top.bot_name} (${top.composite_score}/100)` : 'N/A';
+                topPerfEl.textContent = tops.length
+                    ? tops.map(t => `${t.bot_name} (${t.composite_score}/100)${tops.length > 1 && t.currency ? ' · ' + t.currency : ''}`).join(' | ')
+                    : 'N/A';
             }
             const fleetWinrateEl = document.getElementById('lb-fleet-winrate');
             if (fleetWinrateEl) {
@@ -3045,9 +3192,21 @@
             }
             const fleetPnlEl = document.getElementById('lb-fleet-pnl');
             if (fleetPnlEl) {
-                const pnl = data.fleet_total_pnl_usd || 0;
-                fleetPnlEl.textContent = `$${pnl.toFixed(2)}`;
-                fleetPnlEl.className = `kpi-value font-bold kpi-value--mono ${pnl >= 0 ? 'kpi-value--profit' : 'kpi-value--loss'}`;
+                // One line per currency when the ranking's trades are in several: yen and dollars
+                // do not add up (fleet_total_pnl_usd is null then)
+                const lines = data.fleet_pnl_by_currency || [];
+                if (lines.length > 1) {
+                    fleetPnlEl.className = 'kpi-value kpi-value--split font-bold kpi-value--mono';
+                    fleetPnlEl.innerHTML = lines.map(m => {
+                        const v = Number(m.total_pnl) || 0;
+                        return `<span class="kpi-ccy-line ${pnlClass(v)}">${escapeHtml(formatMoney(v, {currency: m.currency}))}</span>`;
+                    }).join('');
+                } else {
+                    const pnl = data.fleet_total_pnl_usd || 0;
+                    const ccy = data.currency || (lines.length ? lines[0].currency : rowCurrency(null));
+                    fleetPnlEl.textContent = formatMoney(pnl, {currency: ccy});
+                    fleetPnlEl.className = `kpi-value font-bold kpi-value--mono ${pnl >= 0 ? 'kpi-value--profit' : 'kpi-value--loss'}`;
+                }
             }
             const totalBotsEl = document.getElementById('lb-total-bots');
             if (totalBotsEl) {
@@ -3061,6 +3220,8 @@
                     tbody.innerHTML = lbEmptyRow(11);
                 } else {
                     tbody.innerHTML = usdRows.map(bot => {
+                        // Each row's money in its own currency (the bot's account's)
+                        const ccy = bot.currency || rowCurrency(null);
                         const closedPnlClass = bot.closed_pnl_usd >= 0 ? 'pnl-positive' : 'pnl-negative';
                         const floatingPnlClass = bot.floating_pnl_usd > 0 ? 'pnl-positive' : (bot.floating_pnl_usd < 0 ? 'pnl-negative' : 'td-dim');
                         return `<tr>
@@ -3070,11 +3231,11 @@
                             ${lbTradesCell(bot)}
                             <td>
                                 <span class="pnl-chip ${bot.total_pnl_usd > 0 ? 'pnl-chip--profit' : (bot.total_pnl_usd < 0 ? 'pnl-chip--loss' : 'td-dim')}">
-                                    ${bot.total_pnl_usd > 0 ? '+' : ''}$${bot.total_pnl_usd.toFixed(2)}
+                                    ${formatMoney(bot.total_pnl_usd, {signed: true, currency: ccy})}
                                 </span>
                             </td>
-                            <td class="font-mono ${closedPnlClass}">$${bot.closed_pnl_usd.toFixed(2)}</td>
-                            <td class="font-mono ${floatingPnlClass}">$${bot.floating_pnl_usd.toFixed(2)}</td>
+                            <td class="font-mono ${closedPnlClass}">${formatMoney(bot.closed_pnl_usd, {currency: ccy})}</td>
+                            <td class="font-mono ${floatingPnlClass}">${formatMoney(bot.floating_pnl_usd, {currency: ccy})}</td>
                             ${lbScoreCell(bot)}
                         </tr>`;
                     }).join('');
@@ -3115,7 +3276,7 @@
         const LB_CURVE_EMPTY = 'No closed trades in this period';
         let lbChartExpanded = true;
         try { lbChartExpanded = localStorage.getItem('lb-chart-open') !== '0'; } catch (e) { /* default */ }
-        let lbChartBot = '';          // '' = every bot
+        let lbChartBot = '';          // '' = every bot, else one line's key (see renderBotPnlCurves)
         let lbCurveUnit = 'usd';      // usd | risk | lot, as the server reports it
         let lbCurveChart = null;
         let lbCurveData = null;
@@ -3187,15 +3348,16 @@
             return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
         }
 
-        // A figure in the chart's own unit: $ for USD, R for risk units, /lot for per-lot
-        function lbCurveMoney(value, unit, compact) {
+        // A figure in the chart's own unit: account currency for 'usd' (ccy: the line's own, when
+        // the scope mixes currencies), R for risk units, /lot for per-lot
+        function lbCurveMoney(value, unit, compact, ccy) {
+            if (unit === 'usd') return formatMoney(value, ccy === undefined ? {compact: !!compact} : {compact: !!compact, currency: ccy});
             const n = Number(value) || 0;
             const sign = n < 0 ? '-' : '';
             const abs = Math.abs(n);
             let text;
             if (compact && abs >= 1000) text = `${(abs / 1000).toFixed(abs >= 10000 ? 0 : 1)}k`;
             else text = abs.toFixed(compact ? 0 : 2);
-            if (unit === 'usd') return `${sign}$${text}`;
             if (unit === 'risk') return `${sign}${text}R`;
             return `${sign}${text}/lot`;
         }
@@ -3221,7 +3383,7 @@
                             backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0',
                             callbacks: {
                                 title: items => items.length ? lbCurveDayFull(items[0].parsed.x) : '',
-                                label: item => `${item.dataset.label}: ${lbCurveMoney(item.parsed.y, lbCurveUnit)}`,
+                                label: item => `${item.dataset.label}: ${lbCurveMoney(item.parsed.y, lbCurveUnit, false, item.dataset.ccy)}`,
                                 // The step since the previous day is that day's own closed P&L
                                 afterLabel: item => {
                                     const points = item.dataset.data;
@@ -3229,56 +3391,83 @@
                                     if (!previous) return '';
                                     const delta = item.parsed.y - previous.y;
                                     if (!delta) return '';
-                                    return `Δ ${delta > 0 ? '+' : ''}${lbCurveMoney(delta, lbCurveUnit)}`;
+                                    return `Δ ${delta > 0 ? '+' : ''}${lbCurveMoney(delta, lbCurveUnit, false, item.dataset.ccy)}`;
                                 }
                             }
                         }
                     },
-                    scales: {
-                        x: {
-                            type: 'linear',
-                            grid: { display: false },
-                            ticks: {
-                                color: '#a0a0a0', maxRotation: 0, autoSkip: true, maxTicksLimit: 6,
-                                callback: value => lbCurveDay(value)
-                            }
-                        },
-                        y: {
-                            // A brighter line at zero makes profit and loss read at a glance
-                            grid: {
-                                color: ctx => (ctx.tick && ctx.tick.value === 0
-                                    ? 'rgba(148,163,184,0.45)' : 'rgba(64,64,64,0.28)')
-                            },
-                            ticks: { color: '#a0a0a0', callback: value => lbCurveMoney(value, lbCurveUnit, true) }
-                        }
-                    }
+                    scales: lbCurveScales([undefined])
                 }
             });
             return lbCurveChart;
         }
 
+        // The x axis plus one y axis per currency: y on the left, y1 on the right. A scope whose
+        // accounts are in different currencies draws each currency's lines against its own axis;
+        // any other scope has one axis (`undefined`: the page's currency, or the R/lot unit).
+        function lbCurveScales(axisCurrencies) {
+            const scales = {
+                x: {
+                    type: 'linear',
+                    grid: { display: false },
+                    ticks: {
+                        color: '#a0a0a0', maxRotation: 0, autoSkip: true, maxTicksLimit: 6,
+                        callback: value => lbCurveDay(value)
+                    }
+                }
+            };
+            axisCurrencies.forEach((ccy, i) => {
+                scales[i ? `y${i}` : 'y'] = {
+                    position: i % 2 ? 'right' : 'left',
+                    // A brighter line at zero makes profit and loss read at a glance
+                    grid: i ? { display: false } : {
+                        color: ctx => (ctx.tick && ctx.tick.value === 0
+                            ? 'rgba(148,163,184,0.45)' : 'rgba(64,64,64,0.28)')
+                    },
+                    ticks: { color: '#a0a0a0', callback: value => lbCurveMoney(value, lbCurveUnit, true, ccy) }
+                };
+            });
+            return scales;
+        }
+
         function renderBotPnlCurves(data) {
             const series = (data && data.series) || [];
             lbCurveUnit = (data && data.unit) || 'usd';
+            // Money lines in several currencies get an axis each; otherwise one axis in the
+            // lines' currency (the page's when the server names none)
+            const currencies = lbCurveUnit === 'usd' ? ((data && data.currencies) || []) : [];
+            const mixed = currencies.length > 1;
+            const axisCurrencies = mixed ? currencies
+                : [lbCurveUnit === 'usd' && data && data.currency ? data.currency : undefined];
+            const lineCurrency = s => (lbCurveUnit !== 'usd' ? undefined : (s.currency || axisCurrencies[0]));
+            const lineLabel = s => (s.bot_name || s.bot_id) + (mixed && s.currency ? ` (${s.currency})` : '');
+            // One key per line: a bot with a line per currency gets one per currency, so the focus
+            // picker can show either of them on its own
+            const lineKey = s => (mixed && s.currency ? `${s.bot_id}|${s.currency}` : String(s.bot_id));
             // Focus list mirrors the chart: every plotted bot with its final result
             const select = document.getElementById('lb-chart-bot');
             if (select) {
                 const options = ['<option value="">All bots</option>'].concat(series.map(s =>
-                    `<option value="${escapeHtml(s.bot_id)}">${escapeHtml(s.bot_name)} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit))}</option>`));
+                    `<option value="${escapeHtml(lineKey(s))}">${escapeHtml(lineLabel(s))} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit, false, lineCurrency(s)))}</option>`));
                 select.innerHTML = options.join('');
-                // A focus that no longer has a curve (another account or period) falls back to all
-                lbChartBot = series.some(s => s.bot_id === lbChartBot) ? lbChartBot : '';
+                // A focus that no longer has a line keeps the same bot's line if there is one (the
+                // other basis draws one line per bot instead of one per currency), else shows all
+                if (lbChartBot && !series.some(s => lineKey(s) === lbChartBot)) {
+                    const sameBot = series.find(s => String(s.bot_id) === lbChartBot.split('|')[0]);
+                    lbChartBot = sameBot ? lineKey(sameBot) : '';
+                }
                 select.value = lbChartBot;
             }
             const subtitle = document.getElementById('lb-chart-subtitle');
             if (subtitle) {
                 subtitle.textContent = lbCurveUnit === 'usd'
-                    ? 'Daily cumulative closed P&L in USD · same account scope and period as the ranking'
+                    ? `Daily cumulative closed P&L in ${mixed ? currencies.join(' and ') + ', each on its own axis'
+                        : (axisCurrencies[0] || (typeof displayCurrency !== 'undefined' && displayCurrency) || 'account currency')} · same account scope and period as the ranking`
                     : `Daily cumulative closed P&L per ${lbCurveUnit === 'risk' ? 'lot per stop pip' : 'lot'} · position size taken out`;
             }
             const chart = lbEnsureCurveChart();
             const plotted = series.filter(s => s.points && s.points.length);
-            const shown = lbChartBot ? plotted.filter(s => s.bot_id === lbChartBot) : plotted;
+            const shown = lbChartBot ? plotted.filter(s => lineKey(s) === lbChartBot) : plotted;
             if (!chart || !shown.length) {
                 if (chart) {
                     chart.data.datasets = [];
@@ -3289,12 +3478,15 @@
                 return;
             }
             lbCurveEmpty(false);
+            chart.options.scales = lbCurveScales(axisCurrencies);
             chart.data.datasets = shown.map(s => {
                 // The colour follows the bot's place on the full curve list, so focusing one does
                 // not change the hue it had among the others
                 const color = LB_CURVE_COLORS[Math.max(0, series.indexOf(s)) % LB_CURVE_COLORS.length];
                 return {
-                    label: s.bot_name || s.bot_id,
+                    label: lineLabel(s),
+                    ccy: lineCurrency(s),
+                    yAxisID: mixed && currencies.indexOf(s.currency) > 0 ? `y${currencies.indexOf(s.currency)}` : 'y',
                     data: s.points.map(p => ({ x: p.t, y: p.v })),
                     borderColor: color,
                     backgroundColor: color + '22',
@@ -4181,7 +4373,7 @@
             chip.style.display = 'inline-flex';
             chip.innerHTML = `
                 <span>${isBuy ? 'BUY' : 'SELL'} ${escapeHtml(pos.volume)}L @ ${escapeHtml(pos.entry_price)}</span>
-                ${hasPnl ? `<span style="color:${pnlColor}; font-weight:700;">${pnlSign}$${pnlNum.toFixed(2)} (${pnlSign}${(pnlPips||0).toFixed(1)}p)</span>` : ''}
+                ${hasPnl ? `<span style="color:${pnlColor}; font-weight:700;">${formatMoney(pnlNum, {signed: true, currency: rowCurrency(pos.account_id)})} (${pnlSign}${(pnlPips||0).toFixed(1)}p)</span>` : ''}
                 ${pos.sl_price ? `<span class="td-dim" style="font-size:0.68rem;">SL:${escapeHtml(pos.sl_price)}</span>` : ''}
                 ${pos.tp_price ? `<span class="td-dim" style="font-size:0.68rem;">TP:${escapeHtml(pos.tp_price)}</span>` : ''}
             `;
