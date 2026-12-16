@@ -1498,8 +1498,8 @@ async def api_get_bot_command(command_id: str):
     return cmd.for_dashboard()
 
 
-# OrbRE2Bot's --AdoptedBotIds: comma separated, quoted or not.
-_ADOPTED_FLAG_RE = re.compile(r'--AdoptedBotIds=(?:"([^"]*)"|([^\s"\\]+))')
+# OrbRE2Bot's --AdoptedBotIds: comma separated, quoted or not, after `=` or a space.
+_ADOPTED_FLAG_RE = re.compile(r'--AdoptedBotIds(?:=|\s+)(?:"([^"]*)"|([^\s"\\]+))')
 
 
 def _adopted_bot_ids(cfg: Dict) -> Set[str]:

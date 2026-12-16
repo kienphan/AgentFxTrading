@@ -316,6 +316,8 @@ def test_adopted_ids_are_read_from_the_run_command():
     adopted = dashboard_module._adopted_bot_ids
     assert adopted({"run_command": "run Bot.algo --AdoptedBotIds=us30_orb --BotId=x"}) == {"us30_orb"}
     assert adopted({"run_command": 'run Bot.algo --AdoptedBotIds="a, b" --BotId=x'}) == {"a", "b"}
+    assert adopted({"run_command": "run Bot.algo --AdoptedBotIds us30_orb --BotId=x"}) == {"us30_orb"}
+    assert adopted({"run_command": 'run Bot.algo --AdoptedBotIds "a,b" --BotId=x'}) == {"a", "b"}
     assert adopted({"run_command": "run Bot.algo --BotId=x"}) == set()
 
 

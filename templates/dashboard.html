@@ -3276,7 +3276,7 @@
         const LB_CURVE_EMPTY = 'No closed trades in this period';
         let lbChartExpanded = true;
         try { lbChartExpanded = localStorage.getItem('lb-chart-open') !== '0'; } catch (e) { /* default */ }
-        let lbChartBot = '';          // '' = every bot
+        let lbChartBot = '';          // '' = every bot, else one line's key (see renderBotPnlCurves)
         let lbCurveUnit = 'usd';      // usd | risk | lot, as the server reports it
         let lbCurveChart = null;
         let lbCurveData = null;
@@ -3441,14 +3441,21 @@
                 : [lbCurveUnit === 'usd' && data && data.currency ? data.currency : undefined];
             const lineCurrency = s => (lbCurveUnit !== 'usd' ? undefined : (s.currency || axisCurrencies[0]));
             const lineLabel = s => (s.bot_name || s.bot_id) + (mixed && s.currency ? ` (${s.currency})` : '');
+            // One key per line: a bot with a line per currency gets one per currency, so the focus
+            // picker can show either of them on its own
+            const lineKey = s => (mixed && s.currency ? `${s.bot_id}|${s.currency}` : String(s.bot_id));
             // Focus list mirrors the chart: every plotted bot with its final result
             const select = document.getElementById('lb-chart-bot');
             if (select) {
                 const options = ['<option value="">All bots</option>'].concat(series.map(s =>
-                    `<option value="${escapeHtml(s.bot_id)}">${escapeHtml(lineLabel(s))} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit, false, lineCurrency(s)))}</option>`));
+                    `<option value="${escapeHtml(lineKey(s))}">${escapeHtml(lineLabel(s))} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit, false, lineCurrency(s)))}</option>`));
                 select.innerHTML = options.join('');
-                // A focus that no longer has a curve (another account or period) falls back to all
-                lbChartBot = series.some(s => s.bot_id === lbChartBot) ? lbChartBot : '';
+                // A focus that no longer has a line keeps the same bot's line if there is one (the
+                // other basis draws one line per bot instead of one per currency), else shows all
+                if (lbChartBot && !series.some(s => lineKey(s) === lbChartBot)) {
+                    const sameBot = series.find(s => String(s.bot_id) === lbChartBot.split('|')[0]);
+                    lbChartBot = sameBot ? lineKey(sameBot) : '';
+                }
                 select.value = lbChartBot;
             }
             const subtitle = document.getElementById('lb-chart-subtitle');
@@ -3460,7 +3467,7 @@
             }
             const chart = lbEnsureCurveChart();
             const plotted = series.filter(s => s.points && s.points.length);
-            const shown = lbChartBot ? plotted.filter(s => s.bot_id === lbChartBot) : plotted;
+            const shown = lbChartBot ? plotted.filter(s => lineKey(s) === lbChartBot) : plotted;
             if (!chart || !shown.length) {
                 if (chart) {
                     chart.data.datasets = [];
