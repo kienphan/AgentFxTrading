@@ -9,8 +9,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any
-from zoneinfo import ZoneInfo
 from app.docker_manager import docker_manager
+from app.market_hours import NEW_YORK_TZ, is_fx_weekend
 from app.portfolio import get_portfolio_manager
 
 logger = logging.getLogger("AgentFxTrading.Watchdog")
@@ -206,10 +206,13 @@ def is_broker_connectivity_reason(reason: str) -> bool:
 
 
 def is_forex_weekend(now_utc: datetime.datetime) -> bool:
-    """FX closes Friday 21:00 UTC and reopens Sunday 21:00 UTC (mirrors get_market_sessions_info)."""
-    weekday = now_utc.weekday()
-    hour = now_utc.hour + now_utc.minute / 60.0
-    return (weekday == 4 and hour >= 21.0) or weekday == 5 or (weekday == 6 and hour < 21.0)
+    """FX is shut: Friday 17:00 to Sunday 17:00 New York, the dashboard's own weekend.
+
+    In New York time, not fixed UTC hours: in winter the market stays open until 22:00 UTC on
+    Friday, and on Sunday it is still shut at 21:30 UTC when the weekend sleep starts the bots
+    again, so their login loop until the reopen is not taken for a stuck bot.
+    """
+    return is_fx_weekend(now_utc)
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +227,7 @@ def is_forex_weekend(now_utc: datetime.datetime) -> bool:
 # US DST the way the market's own close and reopen do.
 # ---------------------------------------------------------------------------
 
-NEW_YORK = ZoneInfo("America/New_York")
+NEW_YORK = NEW_YORK_TZ
 WEEKEND_SLEEP_FROM = datetime.time(17, 10)  # Friday: FX, gold and US indices close at 17:00 NY
 WEEKEND_WAKE_AT = datetime.time(16, 30)     # Sunday: FX reopens at 17:00 NY; 30 min to log in
 WEEKEND_SLEEP_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "weekend_sleep.json"
@@ -247,8 +250,10 @@ def weekend_sleep_key(now_utc: datetime.datetime) -> Optional[str]:
 
 
 def trades_through_weekend(run_command: Optional[str]) -> bool:
-    """True when the bot's --symbol is a crypto pair, which keeps trading on Saturday and Sunday."""
-    m = re.search(r'--symbol=("?)([^"\s\\]+)\1', run_command or "", re.IGNORECASE)
+    """True when the bot's --symbol is a crypto pair, which keeps trading on Saturday and Sunday.
+
+    Takes the flag as `--symbol=BTCUSD` or `--symbol BTCUSD`, quoted or not."""
+    m = re.search(r'--symbol(?:=|\s+)("?)([^"\s\\]+)\1', run_command or "", re.IGNORECASE)
     return bool(m) and m.group(2).upper().startswith(CRYPTO_SYMBOL_PREFIXES)
 
 
@@ -498,7 +503,8 @@ class CbotWatchdog:
 
         The state file names the containers the watchdog stopped, so a service restart
         mid-weekend neither stops a bot someone started by hand nor forgets to start the others.
-        A stop or start that fails is retried next cycle.
+        A stop or start that fails is retried next cycle. The file is written before the first
+        stop and after each one, so a restart part-way through the stops loses none of them.
         """
         if self.weekend_sleep_state is None:
             return
@@ -520,28 +526,34 @@ class CbotWatchdog:
                     f"[CBOT WATCHDOG] Market closed for the weekend: stopping {len(pending)} bot(s) "
                     f"until Sunday {WEEKEND_WAKE_AT:%H:%M} New York time."
                 )
-            still_pending = []
-            for name in pending:
+                # The plan goes to disk before the first stop. After a restart the running
+                # containers no longer include the ones already stopped, so the plan, not
+                # them, says which bots are still to stop.
+                self._save_sleep_state({"weekend": key, "stopped": list(stopped), "pending": list(pending)})
+            for name in list(pending):
                 result = docker_manager.stop_container(name)
                 message = result.get("message", "")
                 if result.get("success"):
+                    pending.remove(name)
                     if name not in stopped:
                         stopped.append(name)
                     logger.info(f"[CBOT WATCHDOG] Weekend sleep: stopped '{name}'.")
                     self._record_event(name, "Weekend sleep: market closed", True, message)
                 elif "not found" in message.lower():
-                    continue   # removed meanwhile: nothing to start on Sunday
+                    pending.remove(name)   # removed meanwhile: nothing to start on Sunday
                 else:
-                    still_pending.append(name)
                     logger.error(f"[CBOT WATCHDOG] Weekend sleep: could not stop '{name}': {message}")
-            new_state = {"weekend": key, "stopped": stopped, "pending": still_pending}
-            if new_state != state:
-                self._save_sleep_state(new_state)
+                    continue   # stays pending: retried next cycle
+                # Saved after every stop, not once at the end: a restart between two stops must
+                # still find this bot among the ones to start on Sunday.
+                self._save_sleep_state({"weekend": key, "stopped": list(stopped), "pending": list(pending)})
             return
 
         if stopped or pending:
             still_stopped = []
-            for name in stopped:
+            # A bot whose stop kept failing is started as well if it is down by now (the stop
+            # went through late, or it exited on its own): nothing else brings it back.
+            for name in stopped + [name for name in pending if name not in stopped]:
                 config = by_name.get(name)
                 if config is None:
                     logger.info(f"[CBOT WATCHDOG] Weekend wake: '{name}' has no config any more, not starting it.")

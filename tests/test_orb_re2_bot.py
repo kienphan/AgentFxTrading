@@ -174,7 +174,9 @@ def test_one_position_and_one_signal_per_session():
 def test_the_entry_window_and_the_eod_flatten_both_cut_entries_off():
     assert "if (MaxEntryWindowMinutes > 0 && (now - sessionOpen).TotalMinutes > MaxEntryWindowMinutes) return;" in SOURCE
     assert "if (now >= EodFlattenUtc(now)) return;" in SOURCE
-    assert 'FlattenAll("End of session");' in SOURCE
+    # Retried every 10 s until the bot is flat (418e258): the session counts as flattened only then.
+    assert 'if (FlattenAll("End of session"))' in SOURCE
+    assert '_eodFlattened = true;' in SOURCE
 
 
 def test_a_narrow_opening_range_skips_the_session():

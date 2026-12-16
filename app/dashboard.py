@@ -19,6 +19,7 @@ from datetime import datetime, date, time as dt_time, timedelta, timezone
 from typing import Dict, List, Optional, Any, Set
 from zoneinfo import ZoneInfo
 from app.accounts import FALLBACK_CURRENCY, get_account_registry, scope_currency, scope_money_by_currency
+from app.market_hours import NEW_YORK_TZ, is_fx_weekend
 from app.leaderboard import (InvalidDateRange, compute_bot_leaderboard, compute_bot_pnl_curves,
                              compute_profit_factor)
 import logging
@@ -498,15 +499,19 @@ def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]
     and the cBot logs use — so each bar matches the platform statement. The Recent Trades table
     still renders the same timestamps in Vietnam time, so a trade after 00:00 VN can sit in the
     previous bar.
+
+    Each day also carries `by_currency`, its P&L per account currency ({"JPY": ..., "USD": ...}).
+    In a scope whose accounts are in different currencies `pnl` adds yen to dollars, so the
+    charts draw `by_currency` instead, one series per currency.
     """
     days = max(1, int(days))
     conn = get_db()
     conn.row_factory = sqlite3.Row
-    history = []
     try:
         query = """
             SELECT
                 DATE(COALESCE(exit_time, entry_time)) as date,
+                account_id,
                 SUM(pnl) as pnl,
                 COUNT(*) as trades
             FROM positions
@@ -519,20 +524,27 @@ def get_daily_pnl_history(days: int = 30, account_id: str = "all") -> List[Dict]
         elif account_id and account_id != "all":
             query += " AND account_id = ?"
             params.append(account_id)
-
-        query += " GROUP BY DATE(COALESCE(exit_time, entry_time)) ORDER BY date DESC LIMIT ?"
-        params.append(days)
-
-        cursor = conn.execute(query, tuple(params))
-        for row in cursor.fetchall():
-            history.append({
-                "date": row["date"],
-                "pnl": round(row["pnl"], 2) if row["pnl"] is not None else 0,
-                "trades": row["trades"]
-            })
+        query += " GROUP BY DATE(COALESCE(exit_time, entry_time)), account_id"
+        rows = conn.execute(query, tuple(params)).fetchall()
+        currency_of = {r["account_id"]: r["currency"]
+                       for r in conn.execute("SELECT account_id, currency FROM accounts").fetchall()}
     finally:
         conn.close()
-    return list(reversed(history))  # Reverse to chronological order
+
+    by_day: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        day = by_day.setdefault(row["date"], {"date": row["date"], "pnl": 0.0, "trades": 0, "by_currency": {}})
+        pnl = float(row["pnl"] or 0.0)
+        code = currency_of.get(row["account_id"]) or FALLBACK_CURRENCY
+        day["pnl"] += pnl
+        day["trades"] += row["trades"]
+        day["by_currency"][code] = day["by_currency"].get(code, 0.0) + pnl
+    # Chronological; str() also orders the date objects PostgreSQL returns
+    history = [by_day[d] for d in sorted(by_day, key=lambda d: str(d) if d is not None else "")[-days:]]
+    for day in history:
+        day["pnl"] = round(day["pnl"], 2)
+        day["by_currency"] = {code: round(v, 2) for code, v in sorted(day["by_currency"].items())}
+    return history
 
 
 # --- In-Memory Store for AI Decisions (Mini-Feed) ---
@@ -557,7 +569,6 @@ def get_latest_ai_decisions(limit: int = 5, symbol: Optional[str] = None) -> Lis
     return _latest_decisions[:limit]
 
 LONDON_TZ = ZoneInfo("Europe/London")
-NEW_YORK_TZ = ZoneInfo("America/New_York")
 
 # Trading sessions, each in its own market's clock, so their UTC hours follow local DST:
 # London and New York sit an hour later in UTC during the northern winter, Sydney an hour
@@ -569,10 +580,6 @@ MARKET_SESSIONS = (
     ("new_york", "New York", NEW_YORK_TZ, dt_time(8, 0), dt_time(17, 0)),
 )
 
-# FX closes Friday 17:00 New York and reopens Sunday 17:00 New York: 21:00 UTC while the
-# US is on summer time, 22:00 UTC in winter.
-FX_WEEK_EDGE_NY = dt_time(17, 0)
-
 # Judas killzones, each in its own market's clock. AsianRangeJudasSweepBot takes 07:00-10:00
 # and 12:30-16:00 UTC as the summer hours, and with dstRule=Auto (its default, which no preset
 # overrides) moves each one an hour later while Europe or the US is on standard time. That
@@ -582,13 +589,6 @@ JUDAS_KILLZONES = (
     ("London Open Killzone", "London KZ", LONDON_TZ, dt_time(8, 0), dt_time(11, 0)),
     ("NY Overlap Killzone", "NY KZ", NEW_YORK_TZ, dt_time(8, 30), dt_time(12, 0)),
 )
-
-
-def is_fx_weekend(now_utc: datetime) -> bool:
-    """True from the Friday 17:00 New York close to the Sunday 17:00 New York reopen."""
-    ny = now_utc.astimezone(NEW_YORK_TZ)
-    weekday, clock = ny.weekday(), ny.time()
-    return (weekday == 4 and clock >= FX_WEEK_EDGE_NY) or weekday == 5 or (weekday == 6 and clock < FX_WEEK_EDGE_NY)
 
 
 def get_market_session_status(now_utc: datetime, fx_weekend: bool) -> Dict[str, Dict]:
@@ -692,16 +692,23 @@ def get_asset_exposure(account_id: str = "all") -> Dict:
     }
 
 def get_cumulative_equity_curve(days: int = 30, account_id: str = "all") -> List[Dict]:
-    """Compute cumulative PnL curve for high-precision growth visualization."""
+    """Compute cumulative PnL curve for high-precision growth visualization.
+
+    cum_by_currency keeps one running total per account currency: in a scope mixing
+    currencies, cum_pnl adds yen to dollars (see get_daily_pnl_history)."""
     daily = get_daily_pnl_history(days, account_id)
     cumulative = 0.0
+    cum_by_currency: Dict[str, float] = {}
     curve = []
     for d in daily:
         cumulative += float(d.get("pnl", 0.0) or 0.0)
+        for code, pnl in d.get("by_currency", {}).items():
+            cum_by_currency[code] = cum_by_currency.get(code, 0.0) + pnl
         curve.append({
             "date": d["date"],
             "pnl": d["pnl"],
             "cum_pnl": round(cumulative, 2),
+            "cum_by_currency": {code: round(v, 2) for code, v in sorted(cum_by_currency.items())},
             "trades": d.get("trades", 0)
         })
     return curve
@@ -1491,9 +1498,25 @@ async def api_get_bot_command(command_id: str):
     return cmd.for_dashboard()
 
 
-def _config_for_bot(pm, bot_id: str) -> Optional[Dict]:
-    """The cbot_configs row whose container reports `bot_id`, or None."""
-    return next((cfg for cfg in pm.get_cbot_configs() if bot_id_for_config(cfg) == bot_id), None)
+# OrbRE2Bot's --AdoptedBotIds: comma separated, quoted or not.
+_ADOPTED_FLAG_RE = re.compile(r'--AdoptedBotIds=(?:"([^"]*)"|([^\s"\\]+))')
+
+
+def _adopted_bot_ids(cfg: Dict) -> Set[str]:
+    """The bot ids whose positions this config's bot manages as its own (--AdoptedBotIds)."""
+    m = _ADOPTED_FLAG_RE.search(cfg.get("run_command") or "")
+    if not m:
+        return set()
+    return {sanitize_bot_id(part) for part in (m.group(1) or m.group(2) or "").split(",") if part.strip()}
+
+
+def _owner_configs(pm, bot_id: str) -> List[Dict]:
+    """The cbot_configs rows whose bot manages positions labelled `bot_id`: the one that reports
+    that id first, then any that adopted it (OrbRE2Bot's AdoptedBotIds, for a renamed
+    predecessor). An adopted position keeps the old id in the DB and on screen."""
+    configs = pm.get_cbot_configs()
+    own = [cfg for cfg in configs if bot_id_for_config(cfg) == bot_id]
+    return own + [cfg for cfg in configs if cfg not in own and bot_id in _adopted_bot_ids(cfg)]
 
 
 def _polls_now(bot_id: str) -> bool:
@@ -1511,20 +1534,34 @@ def _command_owner(pm, pos: Dict, what: str):
     polling now (every 2 s): a container that is still logging in, runs an .algo built before
     the command poll or has CommandPollMs=0 is refused at once instead of letting the command
     expire after 15 s. `what` ("close the position", "set the levels") ends the message.
+
+    A bot that adopted the position's bot id (AdoptedBotIds) owns it too, and takes the command
+    when the bot of that id cannot: it is the one managing the position now.
     """
     if pos.get("bot_id") == "manual":
         return None, f"Manual position: no bot owns it; {what} in cTrader"
-    owner = _config_for_bot(pm, pos["bot_id"])
-    if owner is not None:
+
+    def not_polling(bot_id: str) -> str:
+        return (f"{bot_id} is not taking dashboard commands (no poll in the last "
+                f"{bot_commands.POLL_STALE_S:.0f} s: still logging in, an .algo built before the "
+                f"command poll, or CommandPollMs=0); {what} in cTrader")
+
+    owners = _owner_configs(pm, pos["bot_id"])
+    if not owners:
+        # No config reports this id (a bot run by hand): only its own poll says it is there.
+        return (pos["bot_id"], None) if _polls_now(pos["bot_id"]) else (None, not_polling(pos["bot_id"]))
+
+    why_not = None
+    for owner in owners:
+        bot_id = bot_id_for_config(owner)
         status = docker_manager.get_container_status(owner["name"]).get("status")
         if status != "running":
-            return None, f"Container {owner['name']} is {status}; {what} in cTrader"
-    bot_id = bot_id_for_config(owner) if owner is not None else pos["bot_id"]
-    if not _polls_now(bot_id):
-        return None, (f"{bot_id} is not taking dashboard commands (no poll in the last "
-                      f"{bot_commands.POLL_STALE_S:.0f} s: still logging in, an .algo built before the "
-                      f"command poll, or CommandPollMs=0); {what} in cTrader")
-    return bot_id, None
+            why_not = why_not or f"Container {owner['name']} is {status}; {what} in cTrader"
+        elif not _polls_now(bot_id):
+            why_not = why_not or not_polling(bot_id)
+        else:
+            return bot_id, None
+    return None, why_not
 
 
 def _reflect_levels_in_cache(pm, cmd) -> None:

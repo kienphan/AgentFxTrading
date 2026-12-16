@@ -498,6 +498,24 @@ def test_is_forex_weekend_bounds():
     assert wd.is_forex_weekend(datetime(2026, 9, 14, 2, 0, tzinfo=timezone.utc)) is False     # Mon
 
 
+def test_is_forex_weekend_follows_new_york_winter_time():
+    # 2026-12-11 is a Friday with New York on EST (UTC-5): FX closes at 22:00 UTC, not 21:00.
+    assert wd.is_forex_weekend(datetime(2026, 12, 11, 21, 30, tzinfo=timezone.utc)) is False
+    assert wd.is_forex_weekend(datetime(2026, 12, 11, 22, 0, tzinfo=timezone.utc)) is True
+    # Sunday: still shut at 21:30 UTC, when the weekend sleep starts the bots again.
+    assert wd.is_forex_weekend(datetime(2026, 12, 13, 21, 30, tzinfo=timezone.utc)) is True
+    assert wd.is_forex_weekend(datetime(2026, 12, 13, 22, 0, tzinfo=timezone.utc)) is False
+
+
+def test_the_watchdog_and_the_dashboard_agree_on_the_fx_weekend():
+    from app.dashboard import get_market_sessions_info
+    for start in (datetime(2026, 7, 9, tzinfo=timezone.utc), datetime(2026, 12, 10, tzinfo=timezone.utc)):
+        now = start
+        while now < start + timedelta(days=5):
+            assert get_market_sessions_info(now)["is_forex_weekend"] is wd.is_forex_weekend(now), now.isoformat()
+            now += timedelta(minutes=30)
+
+
 def _seed_snapshot(bot_id: str, when: datetime) -> None:
     wd._snapshot_seen_at[f"live-6094347/{bot_id}"] = when.timestamp()
 
@@ -784,6 +802,12 @@ def test_crypto_bots_trade_through_the_weekend():
     assert not wd.trades_through_weekend(None)
 
 
+def test_crypto_bots_are_found_with_a_space_after_the_symbol_flag():
+    assert wd.trades_through_weekend("run Bot.algo --symbol BTCUSD --period=h1")
+    assert wd.trades_through_weekend('run Bot.algo --symbol "SOLUSD" --period=h1')
+    assert not wd.trades_through_weekend("run Bot.algo --symbol XAUUSD --period=h1")
+
+
 class _SleepDocker:
     """Docker stand-in: a set of running containers that stop/start/restart act on."""
     is_available = True
@@ -791,8 +815,10 @@ class _SleepDocker:
     def __init__(self, running):
         self.running = set(running)
         self.stuck = set()
+        self.stuck_reason = "cBot instance stopped inside container ('stopped by user')"
         self.fail_stop = set()
         self.calls = []
+        self.after_stop = None   # called after each successful stop, e.g. to crash the service
 
     def running_container_names(self):
         return set(self.running)
@@ -802,6 +828,8 @@ class _SleepDocker:
         if name in self.fail_stop:
             return {"success": False, "message": "daemon busy"}
         self.running.discard(name)
+        if self.after_stop:
+            self.after_stop(name)
         return {"success": True, "message": f"Container {name} stopped"}
 
     def start_container(self, name, command):
@@ -820,8 +848,7 @@ class _SleepDocker:
         if name not in self.running:
             return {"status": "exited", "healthy": False, "stuck": False, "reason": "Container is exited"}
         if name in self.stuck:
-            return {"status": "running", "healthy": False, "stuck": True,
-                    "reason": "cBot instance stopped inside container ('stopped by user')"}
+            return {"status": "running", "healthy": False, "stuck": True, "reason": self.stuck_reason}
         return {"status": "running", "healthy": True, "stuck": False, "reason": "Healthy and running"}
 
     def of(self, kind):
@@ -925,3 +952,69 @@ def test_weekend_sleep_skips_a_bot_whose_config_was_deleted(sleep_env):
     watchdog.check_and_heal(now_utc=SUNDAY_REOPEN)
     assert docker.of("start") == ["cbot-fx"]
     assert _saved(state)["stopped"] == []
+
+
+class _ServiceDied(Exception):
+    pass
+
+
+def test_weekend_sleep_still_wakes_every_bot_after_the_service_dies_mid_stop(sleep_env):
+    docker, state = sleep_env
+
+    def die_after_the_first_stop(name):
+        docker.after_stop = None
+        raise _ServiceDied(name)   # the container is down, the watchdog never hears back
+
+    docker.after_stop = die_after_the_first_stop
+    with pytest.raises(_ServiceDied):
+        CbotWatchdog(weekend_sleep_state=state).check_and_heal(now_utc=FRIDAY_CLOSE)
+    assert docker.running == {"cbot-gold", "cbot-btc", "unrelated-container"}
+    # The plan was on disk before the first stop: the bot already down is still to account for.
+    assert _saved(state) == {"weekend": "2026-12-11", "stopped": [], "pending": ["cbot-fx", "cbot-gold"]}
+
+    restarted = CbotWatchdog(weekend_sleep_state=state)                 # agentfx comes back
+    restarted.check_and_heal(now_utc=FRIDAY_CLOSE + timedelta(minutes=1))
+    assert _saved(state) == {"weekend": "2026-12-11", "stopped": ["cbot-fx", "cbot-gold"], "pending": []}
+
+    restarted.check_and_heal(now_utc=SUNDAY_REOPEN)
+    assert docker.of("start") == ["cbot-fx", "cbot-gold"]
+
+
+def test_weekend_sleep_saves_after_each_stop(sleep_env):
+    docker, state = sleep_env
+    seen = []
+    docker.after_stop = lambda name: seen.append(_saved(state))
+    CbotWatchdog(weekend_sleep_state=state).check_and_heal(now_utc=FRIDAY_CLOSE)
+    # What was on disk at each stop: the stops before it are already saved.
+    assert [s["stopped"] for s in seen] == [[], ["cbot-fx"]]
+
+
+def test_weekend_wake_starts_a_bot_whose_stop_failed_once_it_is_down(sleep_env):
+    docker, state = sleep_env
+    docker.fail_stop = {"cbot-fx", "cbot-gold"}
+    watchdog = CbotWatchdog(weekend_sleep_state=state)
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE)
+    assert _saved(state)["pending"] == ["cbot-fx", "cbot-gold"]
+
+    docker.running.discard("cbot-gold")        # its stop went through late; cbot-fx never stopped
+    watchdog.check_and_heal(now_utc=SUNDAY_REOPEN)
+    assert docker.of("start") == ["cbot-gold"]
+    assert _saved(state) == {"weekend": "2026-12-11", "stopped": [], "pending": []}
+
+
+def test_bots_woken_on_a_winter_sunday_are_not_restarted_for_logging_in_before_the_reopen(sleep_env):
+    docker, state = sleep_env
+    watchdog = CbotWatchdog(weekend_sleep_state=state)
+    watchdog.check_and_heal(now_utc=FRIDAY_CLOSE)
+    watchdog.check_and_heal(now_utc=SUNDAY_REOPEN)                     # 21:31 UTC = 16:31 New York
+    assert docker.of("start") == ["cbot-fx", "cbot-gold"]
+
+    # The broker is still shut until 22:00 UTC: the woken bot loops on its login meanwhile.
+    docker.stuck = {"cbot-fx"}
+    docker.stuck_reason = "cTrader CLI stuck in login retries"
+    watchdog.check_and_heal(now_utc=_utc(2026, 12, 13, 21, 45))
+    assert docker.of("restart") == []
+
+    # After the reopen the same loop is a stuck bot again.
+    watchdog.check_and_heal(now_utc=_utc(2026, 12, 13, 22, 15))
+    assert docker.of("restart") == ["cbot-fx"]

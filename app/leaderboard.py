@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, Tuple, Union
+from app.accounts import FALLBACK_CURRENCY
 from app.db import get_db_connection as _get_unified_db
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "portfolio.db"
@@ -492,13 +493,87 @@ def _downsample(points: List[Dict[str, Any]], limit: int = MAX_CURVE_POINTS) -> 
     return [points[round(i * step)] for i in range(limit)]
 
 
-def _rank(rows: List[Dict[str, Any]], tiebreak: str) -> Optional[Dict[str, Any]]:
+def _rank(rows: List[Dict[str, Any]], tiebreak: str, by_currency: bool = False) -> Optional[Dict[str, Any]]:
     """Sort in place (bots with closed trades first, then score, then `tiebreak`), number the
-    ranks, and return the top bot that has closed trades, if any."""
+    ranks, and return the top bot that has closed trades, if any.
+
+    by_currency, for a money ranking whose rows are in different currencies: each currency's
+    rows are ranked on their own, one currency after the other. A score and a P&L counted in
+    yen do not compare with ones in dollars, so there is no single top bot (None)."""
     rows.sort(key=lambda x: (x["total_trades"] > 0, x["composite_score"], x[tiebreak]), reverse=True)
-    for idx, r in enumerate(rows, start=1):
-        r["rank"] = idx
-    return rows[0] if rows and rows[0]["total_trades"] > 0 else None
+    if not by_currency:
+        for idx, r in enumerate(rows, start=1):
+            r["rank"] = idx
+        return rows[0] if rows and rows[0]["total_trades"] > 0 else None
+    # Stable: each currency keeps the order above; a row with no currency (no trade) goes last
+    rows.sort(key=lambda x: (x.get("currency") is None, x.get("currency") or ""))
+    ranks: Dict[Optional[str], int] = {}
+    for r in rows:
+        ranks[r.get("currency")] = ranks.get(r.get("currency"), 0) + 1
+        r["rank"] = ranks[r.get("currency")]
+    return None
+
+
+def _account_currencies(conn) -> Dict[str, str]:
+    """account_id -> the deposit currency its cBots report (FALLBACK_CURRENCY until one does)."""
+    try:
+        rows = conn.execute("SELECT account_id, currency FROM accounts").fetchall()
+    except Exception:
+        return {}
+    return {r[0]: (r[1] or FALLBACK_CURRENCY) for r in rows}
+
+
+def _money_row(bot_id: Any, trades: List[Dict[str, Any]], open_positions: List[Dict[str, Any]],
+               currency: Optional[str]) -> Dict[str, Any]:
+    """One row of the money ranking: a bot's results, all in `currency`."""
+    total_trades = len(trades)
+    wins = [t for t in trades if (t.get("pnl") or 0.0) > 0.0]
+    losses = [t for t in trades if (t.get("pnl") or 0.0) < 0.0]
+    breakevens = [t for t in trades if (t.get("pnl") or 0.0) == 0.0]
+    win_rate = round((len(wins) / total_trades * 100.0), 1) if total_trades > 0 else 0.0
+
+    closed_pnl_usd = round(sum(float(t.get("pnl") or 0.0) for t in trades), 2)
+    floating_pnl_usd = round(sum(float(p.get("pnl") or 0.0) for p in open_positions), 2)
+    total_pnl_usd = round(closed_pnl_usd + floating_pnl_usd, 2)
+
+    gross_profit = sum(float(t.get("pnl") or 0.0) for t in wins)
+    gross_loss = abs(sum(float(t.get("pnl") or 0.0) for t in losses))
+    profit_factor = compute_profit_factor(gross_profit, gross_loss, total_trades)
+
+    symbols = list(set([t["symbol"] for t in trades if t.get("symbol")]
+                       + [p["symbol"] for p in open_positions if p.get("symbol")]))
+
+    # Composite Quant Score & Tier
+    score, tier_badge, tier_label, tier_color = calculate_quant_score(
+        win_rate=win_rate,
+        profit_factor=profit_factor,
+        net_pnl=total_pnl_usd,
+        total_trades=total_trades
+    )
+    return {
+        "bot_id": bot_id,
+        "bot_name": str(bot_id).replace("_", " ").title(),
+        "symbols": symbols,
+        "symbol_display": ", ".join(sorted(symbols)) if symbols else "N/A",
+        "total_trades": total_trades,
+        "total_wins": len(wins),
+        "total_losses": len(losses),
+        "total_breakevens": len(breakevens),
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "gross_profit": round(gross_profit, 2),
+        "gross_loss": round(gross_loss, 2),
+        # The *_usd names predate deposit currencies: the amounts are in `currency`
+        "currency": currency,
+        "closed_pnl_usd": closed_pnl_usd,
+        "floating_pnl_usd": floating_pnl_usd,
+        "total_pnl_usd": total_pnl_usd,
+        "open_positions_count": len(open_positions),
+        "composite_score": score,
+        "tier_badge": tier_badge,
+        "tier_label": tier_label,
+        "tier_color": tier_color
+    }
 
 
 def compute_bot_leaderboard(
@@ -592,67 +667,40 @@ def compute_bot_leaderboard(
 
         bot_rankings: List[Dict[str, Any]] = []
         lot_neutral_rankings: List[Dict[str, Any]] = []
+        currency_of = _account_currencies(conn)
+
+        def money_currency(row: Dict[str, Any]) -> str:
+            return currency_of.get(row.get("account_id"), FALLBACK_CURRENCY)
 
         for b_id in sorted(known_bots):
             # Trades for this bot
             b_trades = [t for t in closed_trades if str(t["bot_id"]) == str(b_id)]
             b_open = [p for p in open_positions if str(p["bot_id"]) == str(b_id)]
 
+            # The money ranking: each row in one currency. Yen and dollars do not add up, so a
+            # bot whose trades sit on accounts in two currencies (the manual entries of a JPY and
+            # a USD account) gets one row per currency. A bot with no trade has no currency yet.
+            codes = sorted({money_currency(r) for r in b_trades + b_open})
+            if len(codes) <= 1:
+                bot_rankings.append(_money_row(b_id, b_trades, b_open, codes[0] if codes else None))
+            else:
+                for code in codes:
+                    bot_rankings.append(_money_row(
+                        b_id,
+                        [t for t in b_trades if money_currency(t) == code],
+                        [p for p in b_open if money_currency(p) == code],
+                        code,
+                    ))
+
+            # The lot-neutral ranking counts risk units, not money: one row per bot, any currency
             total_trades = len(b_trades)
-            wins = [t for t in b_trades if (t.get("pnl") or 0.0) > 0.0]
-            losses = [t for t in b_trades if (t.get("pnl") or 0.0) < 0.0]
-            breakevens = [t for t in b_trades if (t.get("pnl") or 0.0) == 0.0]
-
-            total_wins = len(wins)
-            total_losses = len(losses)
+            total_wins = sum(1 for t in b_trades if (t.get("pnl") or 0.0) > 0.0)
+            total_losses = sum(1 for t in b_trades if (t.get("pnl") or 0.0) < 0.0)
+            total_breakevens = total_trades - total_wins - total_losses
             win_rate = round((total_wins / total_trades * 100.0), 1) if total_trades > 0 else 0.0
-
-            closed_pnl_usd = round(sum(float(t.get("pnl") or 0.0) for t in b_trades), 2)
-            floating_pnl_usd = round(sum(float(p.get("pnl") or 0.0) for p in b_open), 2)
-            total_pnl_usd = round(closed_pnl_usd + floating_pnl_usd, 2)
-
-            # Profit Factor
-            gross_profit = sum(float(t.get("pnl") or 0.0) for t in wins)
-            gross_loss = abs(sum(float(t.get("pnl") or 0.0) for t in losses))
-            profit_factor = compute_profit_factor(gross_profit, gross_loss, total_trades)
-
-            # List symbols traded
             symbols = list(set([t["symbol"] for t in b_trades if t.get("symbol")] + [p["symbol"] for p in b_open if p.get("symbol")]))
             symbol_display = ", ".join(sorted(symbols)) if symbols else "N/A"
-
-            # Composite Quant Score & Tier
-            score, tier_badge, tier_label, tier_color = calculate_quant_score(
-                win_rate=win_rate,
-                profit_factor=profit_factor,
-                net_pnl=total_pnl_usd,
-                total_trades=total_trades
-            )
-
-            # Friendlier bot label
             bot_name_clean = str(b_id).replace("_", " ").title()
-
-            bot_rankings.append({
-                "bot_id": b_id,
-                "bot_name": bot_name_clean,
-                "symbols": symbols,
-                "symbol_display": symbol_display,
-                "total_trades": total_trades,
-                "total_wins": total_wins,
-                "total_losses": total_losses,
-                "total_breakevens": len(breakevens),
-                "win_rate": win_rate,
-                "profit_factor": profit_factor,
-                "gross_profit": round(gross_profit, 2),
-                "gross_loss": round(gross_loss, 2),
-                "closed_pnl_usd": closed_pnl_usd,
-                "floating_pnl_usd": floating_pnl_usd,
-                "total_pnl_usd": total_pnl_usd,
-                "open_positions_count": len(b_open),
-                "composite_score": score,
-                "tier_badge": tier_badge,
-                "tier_label": tier_label,
-                "tier_color": tier_color
-            })
 
             # Lot-neutral view of the same closed trades (open positions carry no final result).
             # The drawdown walks the equity curve, so it needs them oldest first.
@@ -672,7 +720,7 @@ def compute_bot_leaderboard(
                 "total_trades": total_trades,
                 "total_wins": total_wins,
                 "total_losses": total_losses,
-                "total_breakevens": len(breakevens),
+                "total_breakevens": total_breakevens,
                 "win_rate": win_rate,
                 **stats,
                 "composite_score": ln_score,
@@ -681,16 +729,34 @@ def compute_bot_leaderboard(
                 "tier_color": ln_color,
             })
 
+        # The ranking's currency: the one its trades are in, or None when they are in several
+        # (a JPY and a USD account). A bot with no trade yet takes the ranking's own currency.
+        codes = sorted({r["currency"] for r in bot_rankings if r["currency"]})
+        currency = codes[0] if len(codes) == 1 else None
+        for r in bot_rankings:
+            if r["currency"] is None:
+                r["currency"] = currency
+        mixed = len(codes) > 1
+
         # Sort Rankings: bots with closed trades first, then composite_score DESC, then the
-        # tiebreak DESC (USD: total_pnl_usd, lot-neutral: win_rate)
-        top_performer = _rank(bot_rankings, "total_pnl_usd")
+        # tiebreak DESC (USD: total_pnl_usd, lot-neutral: win_rate). Mixed currencies rank the
+        # money table per currency, with one top bot each.
+        top_performer = _rank(bot_rankings, "total_pnl_usd", by_currency=mixed)
+        top_performers = ([r for r in bot_rankings if r["rank"] == 1 and r["total_trades"] > 0]
+                          if mixed else [top_performer] if top_performer else [])
         lot_neutral_top = _rank(lot_neutral_rankings, "win_rate")
 
-        # Fleet Aggregates
+        # Fleet Aggregates. Net P&L is summed per currency; the single figure only when there is
+        # one currency (None otherwise: yen plus dollars is a number in no unit).
         fleet_total_trades = sum(r["total_trades"] for r in bot_rankings)
         fleet_total_wins = sum(r["total_wins"] for r in bot_rankings)
         fleet_win_rate = round((fleet_total_wins / fleet_total_trades * 100.0), 1) if fleet_total_trades > 0 else 0.0
-        fleet_total_pnl_usd = round(sum(r["total_pnl_usd"] for r in bot_rankings), 2)
+        fleet_pnl: Dict[str, float] = {}
+        for r in bot_rankings:
+            if r["currency"]:
+                fleet_pnl[r["currency"]] = fleet_pnl.get(r["currency"], 0.0) + r["total_pnl_usd"]
+        fleet_pnl_by_currency = [{"currency": code, "total_pnl": round(v, 2)} for code, v in sorted(fleet_pnl.items())]
+        fleet_total_pnl_usd = None if mixed else round(sum(r["total_pnl_usd"] for r in bot_rankings), 2)
 
         return {
             "calculated_at": datetime.datetime.now().isoformat(),
@@ -701,11 +767,14 @@ def compute_bot_leaderboard(
             "period_end": until,
             "includes_open_positions": include_open,
             "full_sample_trades": FULL_SAMPLE_TRADES,
-            "total_bots": len(bot_rankings),
+            "total_bots": len(lot_neutral_rankings),   # one per bot; a money row may be per currency
             "fleet_total_trades": fleet_total_trades,
             "fleet_win_rate": fleet_win_rate,
+            "currency": currency,
             "fleet_total_pnl_usd": fleet_total_pnl_usd,
+            "fleet_pnl_by_currency": fleet_pnl_by_currency,
             "top_performer": top_performer,
+            "top_performers": top_performers,
             "rankings": bot_rankings,
             "lot_neutral": {
                 "top_performer": lot_neutral_top,
@@ -753,12 +822,13 @@ def compute_bot_pnl_curves(
     try:
         closed_filter, closed_params = _closed_bounds(params, since, until)
         cursor = conn.execute(f"""
-            SELECT id, bot_id, symbol, volume, pnl, sl_pips, entry_time, exit_time
+            SELECT id, bot_id, symbol, volume, pnl, sl_pips, entry_time, exit_time, account_id
             FROM positions
             WHERE status = 'closed'{account_filter}{closed_filter}
             ORDER BY exit_time DESC
         """, tuple(closed_params))
         closed_trades = [dict(r) for r in cursor.fetchall()]
+        currency_of = _account_currencies(conn)
     finally:
         conn.close()
 
@@ -777,18 +847,31 @@ def compute_bot_pnl_curves(
     end_ms = min(until_ms - 1, now_ms) if until_ms else now_ms
     series: List[Dict[str, Any]] = []
     units = set()
-    for bot_id, bot_trades in by_bot.items():
-        used, points = _curve_points(bot_trades, requested, start_ms, end_ms)
-        if requested != "usd":
-            units.add(used)
-        series.append({
-            "bot_id": bot_id,
-            "bot_name": str(bot_id).replace("_", " ").title(),
-            "total_trades": len(bot_trades),
-            "net": points[-1]["v"] if points else 0.0,
-            "basis": used,
-            "points": _downsample(points),
-        })
+    for bot_id, all_trades in by_bot.items():
+        # Money lines are in their account's currency: a bot trading on a JPY and a USD account
+        # gets a line for each. Lot-neutral lines count risk units, so one line per bot.
+        if requested == "usd":
+            by_code: Dict[Optional[str], List[Dict[str, Any]]] = {}
+            for trade in all_trades:
+                by_code.setdefault(currency_of.get(trade.get("account_id"), FALLBACK_CURRENCY), []).append(trade)
+        else:
+            by_code = {None: all_trades}
+        for code, bot_trades in sorted(by_code.items(), key=lambda kv: kv[0] or ""):
+            used, points = _curve_points(bot_trades, requested, start_ms, end_ms)
+            if requested != "usd":
+                units.add(used)
+            series.append({
+                "bot_id": bot_id,
+                "bot_name": str(bot_id).replace("_", " ").title(),
+                "currency": code,
+                "total_trades": len(bot_trades),
+                "net": points[-1]["v"] if points else 0.0,
+                "basis": used,
+                "points": _downsample(points),
+            })
+    # The currencies of the money lines: several when the scope's accounts are in different
+    # ones, and the chart then gives each currency its own axis
+    currencies = sorted({s["currency"] for s in series if s["currency"]})
 
     # Manual is always on the chart when a running-bot filter is active: it has no container,
     # and a window where no manual trade closed still gets a flat $0 line, so the user's own
@@ -808,6 +891,8 @@ def compute_bot_pnl_curves(
             series.append({
                 "bot_id": MANUAL_BOT_ID,
                 "bot_name": "Manual",
+                # A flat zero: drawn against the first currency's axis when there are several
+                "currency": (currencies[0] if currencies else None) if requested == "usd" else None,
                 "total_trades": 0,
                 "net": 0.0,
                 "basis": requested,
@@ -827,6 +912,8 @@ def compute_bot_pnl_curves(
         "includes_open_positions": include_open,
         "basis": requested,
         "unit": unit,
+        "currency": currencies[0] if len(currencies) == 1 else None,
+        "currencies": currencies,
         "granularity": "day",
         "total_trades": sum(len(trades) for trades in by_bot.values()),
         "total_bots": len(series),

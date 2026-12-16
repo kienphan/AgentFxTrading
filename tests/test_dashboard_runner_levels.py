@@ -169,6 +169,7 @@ def test_live_rows_mark_a_stop_past_break_even_only(cells):
 
 def test_the_tick_handler_hands_the_levels_to_the_same_renderer():
     html = DASHBOARD.read_text(encoding="utf-8")
-    assert "sltpCellHtml(tick.levels, true)" in html
-    assert "sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp)" in html
-    assert "sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp)" in html
+    # The row's account currency rides along: a scope mixing currencies has no page currency
+    assert "sltpCellHtml(tick.levels, true, rowCurrency(tr.dataset.account))" in html
+    assert "sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp, row_ccy)" in html
+    assert "sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp, row_ccy)" in html

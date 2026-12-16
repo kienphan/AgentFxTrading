@@ -203,10 +203,11 @@
 
                 {# SL/TP cell: price plus the bot's P&L estimate at that level; falls back to the
                    entry-time pip distance for rows written before prices were recorded. no_tp: the
-                   bot has taken the TP off (a trailed runner), so the trade exits only at its stop. #}
-                {% macro sltp_line(tag, price, pnl, pips, no_tp=false) %}
+                   bot has taken the TP off (a trailed runner), so the trade exits only at its stop.
+                   ccy: the row's account currency (a scope mixing currencies has no page currency). #}
+                {% macro sltp_line(tag, price, pnl, pips, no_tp=false, ccy=none) %}
                 <div class="sltp-line"><span class="sltp-tag">{{ tag }}</span>
-                    {% if price %}<span class="td-mono">{{ price }}</span>{% if pnl is not none %} <span class="{% if pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">{{ pnl|money(currency, signed=true) }}</span>{% if tag == 'SL' and pnl > 0 %}{% if no_tp %}<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>{% else %}<span class="sltp-chip" title="Stop is past break-even: if price comes back to it the position still closes at this profit.">locked</span>{% endif %}{% endif %}{% endif %}
+                    {% if price %}<span class="td-mono">{{ price }}</span>{% if pnl is not none %} <span class="{% if pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">{{ pnl|money(ccy or currency, signed=true) }}</span>{% if tag == 'SL' and pnl > 0 %}{% if no_tp %}<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>{% else %}<span class="sltp-chip" title="Stop is past break-even: if price comes back to it the position still closes at this profit.">locked</span>{% endif %}{% endif %}{% endif %}
                     {% elif no_tp %}<span class="sltp-none" title="No take-profit at the broker. FlowRSI removes it when it starts trailing the runner left after the partial close; the position then closes at the SL (or on an AI or manual close).">none · exits at SL</span>
                     {% elif pips %}<span class="td-dim">{{ pips }}p</span>
                     {% else %}<span class="td-dim">—</span>{% endif %}
@@ -246,7 +247,8 @@
                                 </thead>
                                 <tbody id="positions-table">
                                     {% for pos in positions %}
-                                    <tr data-bot="{{ pos.bot_id }}" data-id="{{ pos.id }}" data-ctrader-id="{{ pos.ctrader_id or '' }}">
+                                    {% set row_ccy = account_currencies.get(pos.account_id) or currency %}
+                                    <tr data-bot="{{ pos.bot_id }}" data-id="{{ pos.id }}" data-ctrader-id="{{ pos.ctrader_id or '' }}" data-account="{{ pos.account_id or '' }}">
                                         <td class="col-account account-cell">
                                             {% if pos.account_type == 'live' %}
                                             <span class="badge badge--live"><span class="badge-dot"></span>LIVE</span>
@@ -312,7 +314,7 @@
                                         <td>{{ pos.volume }}L</td>
                                         <td class="td-mono">{{ pos.entry_price }}</td>
                                         <td class="td-mono td-current-price">{{ pos.current_price or pos.entry_price }}{% if pos.price_age_seconds is not none %}<span class="td-dim" title="price from the bot's last snapshot"> ·{{ (pos.price_age_seconds // 60) | int }}m</span>{% endif %}</td>
-                                        <td class="td-sltp">{{ sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp) }}{{ sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp) }}</td>
+                                        <td class="td-sltp">{{ sltp_line('SL', pos.sl_price, pos.sl_pnl, pos.sl_pips, pos.no_tp, row_ccy) }}{{ sltp_line('TP', pos.tp_price, pos.tp_pnl, pos.tp_pips, pos.no_tp, row_ccy) }}</td>
                                         <td class="td-pnl-live">
                                             {% if pos.unrealized_pnl is none %}
                                             <span class="td-dim" title="broker-reported P&L arrives with the bot's next snapshot">—</span>
@@ -320,7 +322,7 @@
                                             {% set u_pnl = pos.unrealized_pnl %}
                                             {% set u_pips = pos.unrealized_pnl_pips | default(0) %}
                                             <span class="pnl-chip {% if u_pnl >= 0 %}pnl-chip--profit{% else %}pnl-chip--loss{% endif %}">
-                                                {{ u_pnl|money(currency, signed=true) }} ({% if u_pips > 0 %}+{% endif %}{{ u_pips }}p)
+                                                {{ u_pnl|money(row_ccy, signed=true) }} ({% if u_pips > 0 %}+{% endif %}{{ u_pips }}p)
                                             </span>
                                             {% endif %}
                                         </td>
@@ -442,7 +444,7 @@
                                         <td class="td-mono">{{ trade.exit_price }}</td>
                                         <td class="td-sltp">{{ sltp_line('SL', trade.sl_price, none, trade.sl_pips) }}{{ sltp_line('TP', trade.tp_price, none, trade.tp_pips) }}</td>
                                         <td class="{% if trade.pnl >= 0 %}pnl-positive{% else %}pnl-negative{% endif %} font-bold">
-                                            {{ trade.pnl|money(currency, signed=true) }}
+                                            {{ trade.pnl|money(account_currencies.get(trade.account_id) or currency, signed=true) }}
                                         </td>
                                         <td class="td-reason">{{ close_reason_chip(trade.close_reason) }}</td>
                                         <td class="td-times">
@@ -498,7 +500,10 @@
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="crown" class="kpi-icon text-amber"></i> Top Performer</div>
                         <div id="lb-top-performer" class="kpi-value font-bold" style="color: #fbbf24; font-size: 0.95rem;">
-                            {% if leaderboard and leaderboard.top_performer %}
+                            {% if leaderboard and leaderboard.top_performers and leaderboard.top_performers|length > 1 %}
+                                {# mixed currencies: a top bot per currency #}
+                                {% for t in leaderboard.top_performers %}{{ t.bot_name }} ({{ t.composite_score }}/100) · {{ t.currency }}{% if not loop.last %} | {% endif %}{% endfor %}
+                            {% elif leaderboard and leaderboard.top_performer %}
                                 {{ leaderboard.top_performer.bot_name }} ({{ leaderboard.top_performer.composite_score }}/100)
                             {% else %}
                                 N/A
@@ -513,9 +518,17 @@
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="dollar-sign" class="kpi-icon text-green"></i> Fleet Net PnL</div>
-                        <div id="lb-fleet-pnl" class="kpi-value font-bold kpi-value--mono {% if leaderboard and leaderboard.fleet_total_pnl_usd >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">
-                            {{ (leaderboard.fleet_total_pnl_usd if leaderboard else 0)|money(currency) }}
+                        {# One line per currency when the ranking's trades are in several (renderLeaderboard redraws it the same way) #}
+                        {% set fleet_lines = (leaderboard.fleet_pnl_by_currency if leaderboard else none) or [] %}
+                        {% if fleet_lines|length > 1 %}
+                        <div id="lb-fleet-pnl" class="kpi-value kpi-value--split font-bold kpi-value--mono">{% for m in fleet_lines %}<span class="kpi-ccy-line {% if m.total_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">{{ m.total_pnl|money(m.currency) }}</span>{% endfor %}</div>
+                        {% else %}
+                        {% set fleet_pnl = (leaderboard.fleet_total_pnl_usd if leaderboard else 0) or 0 %}
+                        {% set fleet_ccy = (leaderboard.currency if leaderboard else none) or currency %}
+                        <div id="lb-fleet-pnl" class="kpi-value font-bold kpi-value--mono {% if fleet_pnl >= 0 %}kpi-value--profit{% else %}kpi-value--loss{% endif %}">
+                            {{ fleet_pnl|money(fleet_ccy) }}
                         </div>
+                        {% endif %}
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-label"><i data-lucide="cpu" class="kpi-icon text-blue"></i> Total Tracked Bots</div>
@@ -1831,6 +1844,14 @@
             return `${sign}${symbol}${text}`;
         }
 
+        // The currency of one row's money (a position, a trade): its own account's. A scope mixing
+        // currencies has no displayCurrency, but each of its rows still has one.
+        function rowCurrency(accountId) {
+            const map = typeof ACCOUNT_CURRENCY !== 'undefined' ? ACCOUNT_CURRENCY : {};
+            if (accountId && map[accountId]) return map[accountId];
+            return typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD';
+        }
+
         // Switch the money on screen to another currency (null: mixed) and relabel its captions.
         function setDisplayCurrency(ccy) {
             displayCurrency = ccy;
@@ -1860,25 +1881,25 @@
         function sideChip(s){const c=s==='BUY'?'side-chip--buy':'side-chip--sell';return `<span class="side-chip ${c}">${escapeHtml(s)}</span>`}
         // Single renderer for the P&L cell, shared by the row builder and the live tick handler.
         // Only the broker's own figure is shown; a missing one reads as "—" rather than a guess.
-        function pnlCellHtml(pnl, pips){
+        function pnlCellHtml(pnl, pips, ccy){
             if(pnl===null||pnl===undefined){
                 return '<span class="td-dim" title="broker-reported P&L arrives with the bot\'s next snapshot">—</span>';
             }
             const v=Number(pnl)||0, p=Number(pips)||0;
             const cls=v>=0?'pnl-chip--profit':'pnl-chip--loss';
-            return `<span class="pnl-chip ${cls}">${formatMoney(v, {signed: true})} (${p>0?'+':''}${p.toFixed(1)}p)</span>`;
+            return `<span class="pnl-chip ${cls}">${formatMoney(v, ccy === undefined ? {signed: true} : {signed: true, currency: ccy})} (${p>0?'+':''}${p.toFixed(1)}p)</span>`;
         }
         function escapeHtml(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
         // One SL or TP line: the price plus the bot's P&L estimate at it. Rows written before
         // prices were recorded fall back to the entry-time pip distance. noTp: the bot has taken
         // the TP off (a trailed runner), so the trade exits only at its stop. Mirrors the sltp_line macro.
-        function sltpLineHtml(tag, price, pnl, pips, noTp){
+        function sltpLineHtml(tag, price, pnl, pips, noTp, ccy){
             let body;
             if(price){
                 body=`<span class="td-mono">${escapeHtml(price)}</span>`;
                 if(pnl!==null&&pnl!==undefined){
                     const v=Number(pnl)||0;
-                    body+=` <span class="${v>=0?'pnl-positive':'pnl-negative'}">${formatMoney(v, {signed: true})}</span>`;
+                    body+=` <span class="${v>=0?'pnl-positive':'pnl-negative'}">${formatMoney(v, ccy === undefined ? {signed: true} : {signed: true, currency: ccy})}</span>`;
                     if(tag==='SL'&&v>0){
                         body+=noTp
                             ? '<span class="sltp-chip" title="Trailing stop: the bot moves it up behind price. The position closes when price comes back to it, keeping this profit.">trailing</span>'
@@ -1894,10 +1915,10 @@
             }
             return `<div class="sltp-line"><span class="sltp-tag">${tag}</span>${body}</div>`;
         }
-        function sltpCellHtml(o, withPnl){
+        function sltpCellHtml(o, withPnl, ccy){
             const noTp=withPnl&&!!o.no_tp;
-            return sltpLineHtml('SL', o.sl_price, withPnl?o.sl_pnl:null, o.sl_pips, noTp)
-                 + sltpLineHtml('TP', o.tp_price, withPnl?o.tp_pnl:null, o.tp_pips, noTp);
+            return sltpLineHtml('SL', o.sl_price, withPnl?o.sl_pnl:null, o.sl_pips, noTp, ccy)
+                 + sltpLineHtml('TP', o.tp_price, withPnl?o.tp_pnl:null, o.tp_pips, noTp, ccy);
         }
         // Mirrors the Recent Trades "Open / Close" cell: entry on one line, exit plus time in trade on the next.
         function tradeTimesHtml(t){
@@ -1999,98 +2020,126 @@
         let rawDailyHistory = {{ pnl_history | tojson }};
         let initialExposure = {{ exposure | tojson }};
 
+        // Daily P&L as chart series, one per account currency. A scope whose accounts are in
+        // different currencies gets one series per currency, each on its own axis, instead of a
+        // sum adding yen to dollars; any other scope keeps its one series.
+        const CCY_SERIES_COLORS = ['#38bdf8', '#f59e0b', '#a78bfa', '#34d399'];
+        function dailyPnlSeries(h) {
+            const codes = new Set();
+            h.forEach(d => Object.keys(d.by_currency || {}).forEach(c => codes.add(c)));
+            const sorted = [...codes].sort();
+            if (sorted.length <= 1) {
+                const ccy = sorted.length ? sorted[0] : (typeof displayCurrency !== 'undefined' ? displayCurrency : 'USD');
+                return [{ccy, values: h.map(d => d.pnl || 0)}];
+            }
+            return sorted.map(ccy => ({ccy, values: h.map(d => (d.by_currency || {})[ccy] || 0)}));
+        }
+        // One y axis per currency: the first ('y', Chart.js's own) on the left, the next on the right.
+        function moneyAxisId(i) { return i ? `y${i}` : 'y'; }
+        function moneyScales(series, beginAtZero) {
+            const scales = { x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } } };
+            series.forEach((s, i) => {
+                scales[moneyAxisId(i)] = {
+                    beginAtZero,
+                    position: i % 2 ? 'right' : 'left',
+                    grid: i ? { display: false } : { color: 'rgba(64,64,64,0.3)' },
+                    ticks: { color: '#a0a0a0', callback: v => formatMoney(v, {compact: true, currency: s.ccy}) },
+                };
+            });
+            return scales;
+        }
+        function moneyChartPlugins(series) {
+            return {
+                legend: { display: series.length > 1, labels: { color: '#a0a0a0' } },
+                tooltip: {
+                    backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0',
+                    callbacks: { label: ctx => `${ctx.dataset.label}: ${formatMoney(ctx.parsed.y, {currency: ctx.dataset.ccy})}` },
+                },
+            };
+        }
+        function dailyPnlDatasets(series) {
+            const multi = series.length > 1;
+            return series.map((s, i) => ({
+                label: multi ? `Daily P&L (${s.ccy})` : 'Daily P&L',
+                ccy: s.ccy,
+                yAxisID: moneyAxisId(i),
+                data: s.values,
+                // One colour per currency when there are several, else green/red by the day's sign
+                backgroundColor: multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length] + '99'
+                    : s.values.map(v => v >= 0 ? 'rgba(125,189,30,0.6)' : 'rgba(229,57,53,0.6)'),
+                borderColor: multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length]
+                    : s.values.map(v => v >= 0 ? 'rgba(125,189,30,1)' : 'rgba(229,57,53,1)'),
+                borderWidth: 1,
+                borderRadius: 2
+            }));
+        }
+        function equityDatasets(series) {
+            const multi = series.length > 1;
+            return series.map((s, i) => {
+                const color = multi ? CCY_SERIES_COLORS[i % CCY_SERIES_COLORS.length] : '#38bdf8';
+                let cum = 0;
+                return {
+                    label: multi ? `Cumulative P&L (${s.ccy})` : 'Cumulative Equity',
+                    ccy: s.ccy,
+                    yAxisID: moneyAxisId(i),
+                    data: s.values.map(v => { cum += (v || 0); return parseFloat(cum.toFixed(2)); }),
+                    borderColor: color,
+                    backgroundColor: multi ? 'transparent' : 'rgba(56, 189, 248, 0.12)',
+                    fill: !multi,
+                    tension: 0.25,
+                    borderWidth: 2,
+                    pointRadius: 3,
+                    pointBackgroundColor: color
+                };
+            });
+        }
+
         // 1. Daily P&L Bar Chart
+        const initialPnlSeries = dailyPnlSeries(rawDailyHistory);
         const pnlCtx = document.getElementById('pnl-chart').getContext('2d');
         const pnlChart = new Chart(pnlCtx, {
             type: 'bar',
             data: {
                 labels: rawDailyHistory.map(d=>d.date),
-                datasets: [{
-                    label: 'Daily P&L',
-                    data: rawDailyHistory.map(d=>d.pnl),
-                    backgroundColor: rawDailyHistory.map(d=>d.pnl>=0?'rgba(125,189,30,0.6)':'rgba(229,57,53,0.6)'),
-                    borderColor: rawDailyHistory.map(d=>d.pnl>=0?'rgba(125,189,30,1)':'rgba(229,57,53,1)'),
-                    borderWidth: 1,
-                    borderRadius: 2
-                }]
+                datasets: dailyPnlDatasets(initialPnlSeries)
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false },
-                    tooltip: { backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0' }
-                },
-                scales: {
-                    y: { beginAtZero: true, grid: { color: 'rgba(64,64,64,0.3)' }, ticks: { color: '#a0a0a0', callback: v => formatMoney(v, {compact: true}) } },
-                    x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } }
-                }
+                plugins: moneyChartPlugins(initialPnlSeries),
+                scales: moneyScales(initialPnlSeries, true)
             }
         });
 
         // 2. Cumulative Equity Curve Line Chart
         const equityCtx = document.getElementById('equity-chart').getContext('2d');
-        let cumInit = 0;
-        const cumInitData = rawDailyHistory.map(d => { cumInit += (d.pnl || 0); return parseFloat(cumInit.toFixed(2)); });
         const equityChart = new Chart(equityCtx, {
             type: 'line',
             data: {
                 labels: rawDailyHistory.map(d=>d.date),
-                datasets: [{
-                    label: 'Cumulative Equity',
-                    data: cumInitData,
-                    borderColor: '#38bdf8',
-                    backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                    fill: true,
-                    tension: 0.25,
-                    borderWidth: 2,
-                    pointRadius: 3,
-                    pointBackgroundColor: '#38bdf8'
-                }]
+                datasets: equityDatasets(initialPnlSeries)
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                plugins: {
-                    legend: { display: false },
-                    tooltip: { backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0' }
-                },
-                scales: {
-                    y: { beginAtZero: false, grid: { color: 'rgba(64,64,64,0.3)' }, ticks: { color: '#a0a0a0', callback: v => formatMoney(v, {compact: true}) } },
-                    x: { grid: { display: false }, ticks: { color: '#a0a0a0', maxRotation: 0 } }
-                }
+                plugins: moneyChartPlugins(initialPnlSeries),
+                scales: moneyScales(initialPnlSeries, false)
             }
         });
 
         function updatePnlChart(h) {
             rawDailyHistory = h;
-            // Update Daily Bar Chart
+            const series = dailyPnlSeries(h);
             pnlChart.data.labels = h.map(d=>d.date);
-            pnlChart.data.datasets = [{
-                label: 'Daily P&L',
-                data: h.map(d=>d.pnl),
-                backgroundColor: h.map(d=>d.pnl>=0?'rgba(125,189,30,0.6)':'rgba(229,57,53,0.6)'),
-                borderColor: h.map(d=>d.pnl>=0?'rgba(125,189,30,1)':'rgba(229,57,53,1)'),
-                borderWidth: 1,
-                borderRadius: 2
-            }];
+            pnlChart.data.datasets = dailyPnlDatasets(series);
+            pnlChart.options.plugins = moneyChartPlugins(series);
+            pnlChart.options.scales = moneyScales(series, true);
             pnlChart.update();
 
-            // Update Cumulative Equity Chart
-            let cum = 0;
-            const cumData = h.map(d => { cum += (d.pnl || 0); return parseFloat(cum.toFixed(2)); });
             equityChart.data.labels = h.map(d=>d.date);
-            equityChart.data.datasets = [{
-                label: 'Cumulative Equity',
-                data: cumData,
-                borderColor: '#38bdf8',
-                backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                fill: true,
-                tension: 0.25,
-                borderWidth: 2,
-                pointRadius: 3,
-                pointBackgroundColor: '#38bdf8'
-            }];
+            equityChart.data.datasets = equityDatasets(series);
+            equityChart.options.plugins = moneyChartPlugins(series);
+            equityChart.options.scales = moneyScales(series, false);
             equityChart.update();
         }
 
@@ -2266,12 +2315,12 @@
                     // open, so the chip stays live without the server rebuilding positions.
                     if (tick.pnl !== undefined && tick.pnl !== null) {
                         const pnlCell = tr.querySelector('.td-pnl-live');
-                        if (pnlCell) pnlCell.innerHTML = pnlCellHtml(tick.pnl, tick.pips);
+                        if (pnlCell) pnlCell.innerHTML = pnlCellHtml(tick.pnl, tick.pips, rowCurrency(tr.dataset.account));
                     }
                     // Trailing / break-even stop moves show up here between bar snapshots.
                     if (tick.levels) {
                         const sltpCell = tr.querySelector('.td-sltp');
-                        if (sltpCell) sltpCell.innerHTML = sltpCellHtml(tick.levels, true);
+                        if (sltpCell) sltpCell.innerHTML = sltpCellHtml(tick.levels, true, rowCurrency(tr.dataset.account));
                     }
                 }
             });
@@ -2351,9 +2400,10 @@
                 tb.innerHTML=positions.map(p=>{
                     const curPrice = (p.current_price !== undefined && p.current_price !== null) ? p.current_price : p.entry_price;
                     const priceAge = (typeof p.price_age_seconds === 'number') ? `<span class="td-dim" title="price from the bot's last snapshot"> ·${Math.floor(p.price_age_seconds/60)}m</span>` : '';
-                    const pnlCell = pnlCellHtml(p.unrealized_pnl, p.unrealized_pnl_pips);
+                    const ccy = rowCurrency(p.account_id);
+                    const pnlCell = pnlCellHtml(p.unrealized_pnl, p.unrealized_pnl_pips, ccy);
                     
-                    return `<tr data-bot="${escapeHtml(p.bot_id||'')}" data-id="${p.id}" data-ctrader-id="${p.ctrader_id||''}">
+                    return `<tr data-bot="${escapeHtml(p.bot_id||'')}" data-id="${p.id}" data-ctrader-id="${p.ctrader_id||''}" data-account="${escapeHtml(p.account_id||'')}">
                         <td class="col-account account-cell ${ah}">${accountBadge(p.account_type)}<span class="account-name">${escapeHtml(p.account_label||'')}</span></td>
                         <td>${botBadge(p.bot_id)}</td>
                         <td class="td-mono font-bold td-symbol-chartable" data-symbol="${escapeHtml(p.symbol)}" title="Xem chart TradingView realtime">${escapeHtml(p.symbol)} <i data-lucide="line-chart" class="symbol-chart-icon"></i></td>
@@ -2361,7 +2411,7 @@
                         <td>${escapeHtml(p.volume)}L</td>
                         <td class="td-mono">${escapeHtml(p.entry_price)}</td>
                         <td class="td-mono td-current-price">${escapeHtml(curPrice)}${priceAge}</td>
-                        <td class="td-sltp">${sltpCellHtml(p, true)}</td>
+                        <td class="td-sltp">${sltpCellHtml(p, true, ccy)}</td>
                         <td class="td-pnl-live">${pnlCell}</td>
                         <td class="td-dim">${escapeHtml(p.entry_time)}</td>
                         <td class="td-actions">${levelsButtonHtml(p)}${closeButtonHtml(p)}</td>
@@ -2581,7 +2631,7 @@
                     <td class="td-mono">${escapeHtml(t.entry_price)}</td>
                     <td class="td-mono">${escapeHtml(t.exit_price)}</td>
                     <td class="td-sltp">${sltpCellHtml(t, false)}</td>
-                    <td class="${Number(t.pnl)>=0?'pnl-positive':'pnl-negative'} font-bold">${Number(t.pnl)>0?'+':''}${formatMoney(t.pnl)}</td>
+                    <td class="${Number(t.pnl)>=0?'pnl-positive':'pnl-negative'} font-bold">${formatMoney(t.pnl, {signed: true, currency: rowCurrency(t.account_id)})}</td>
                     <td class="td-reason">${closeReasonHtml(t.close_reason)}</td>
                     <td class="td-times">${tradeTimesHtml(t)}</td>
                 </tr>`).join('');
@@ -3044,11 +3094,23 @@
             }
         }
 
+        // A money ranking whose rows are in different currencies (a JPY and a USD account) sorts
+        // within each currency: a P&L in yen does not compare with one in dollars.
+        function lbCurrencyGroup(a, b) {
+            if ((a.currency || null) === (b.currency || null)) return 0;
+            if (!a.currency) return 1;
+            if (!b.currency) return -1;
+            return String(a.currency).localeCompare(String(b.currency));
+        }
+
         function lbSortedRows(rows, tab) {
             const sort = lbSorts[tab];
             if (!sort) return rows;
             const dir = sort.dir === 'asc' ? 1 : -1;
+            const byCurrency = tab === 'usd' && new Set(rows.map(r => r.currency || null)).size > 1;
             return rows.slice().sort((a, b) => {
+                const group = byCurrency ? lbCurrencyGroup(a, b) : 0;
+                if (group) return group;
                 const av = lbSortValue(a, sort.key);
                 const bv = lbSortValue(b, sort.key);
                 if (av === null || bv === null) {
@@ -3115,10 +3177,14 @@
             const rangeNote = document.getElementById('lb-range-note');
             if (rangeNote) rangeNote.hidden = data.includes_open_positions !== false;
             const lot = data.lot_neutral || { top_performer: null, rankings: [] };
-            const top = lbTab === 'lot' ? lot.top_performer : data.top_performer;
+            // The money ranking of a scope mixing currencies has a top bot per currency
+            const tops = lbTab === 'lot' ? (lot.top_performer ? [lot.top_performer] : [])
+                : (data.top_performers || (data.top_performer ? [data.top_performer] : []));
             const topPerfEl = document.getElementById('lb-top-performer');
             if (topPerfEl) {
-                topPerfEl.textContent = top ? `${top.bot_name} (${top.composite_score}/100)` : 'N/A';
+                topPerfEl.textContent = tops.length
+                    ? tops.map(t => `${t.bot_name} (${t.composite_score}/100)${tops.length > 1 && t.currency ? ' · ' + t.currency : ''}`).join(' | ')
+                    : 'N/A';
             }
             const fleetWinrateEl = document.getElementById('lb-fleet-winrate');
             if (fleetWinrateEl) {
@@ -3126,9 +3192,21 @@
             }
             const fleetPnlEl = document.getElementById('lb-fleet-pnl');
             if (fleetPnlEl) {
-                const pnl = data.fleet_total_pnl_usd || 0;
-                fleetPnlEl.textContent = formatMoney(pnl);
-                fleetPnlEl.className = `kpi-value font-bold kpi-value--mono ${pnl >= 0 ? 'kpi-value--profit' : 'kpi-value--loss'}`;
+                // One line per currency when the ranking's trades are in several: yen and dollars
+                // do not add up (fleet_total_pnl_usd is null then)
+                const lines = data.fleet_pnl_by_currency || [];
+                if (lines.length > 1) {
+                    fleetPnlEl.className = 'kpi-value kpi-value--split font-bold kpi-value--mono';
+                    fleetPnlEl.innerHTML = lines.map(m => {
+                        const v = Number(m.total_pnl) || 0;
+                        return `<span class="kpi-ccy-line ${pnlClass(v)}">${escapeHtml(formatMoney(v, {currency: m.currency}))}</span>`;
+                    }).join('');
+                } else {
+                    const pnl = data.fleet_total_pnl_usd || 0;
+                    const ccy = data.currency || (lines.length ? lines[0].currency : rowCurrency(null));
+                    fleetPnlEl.textContent = formatMoney(pnl, {currency: ccy});
+                    fleetPnlEl.className = `kpi-value font-bold kpi-value--mono ${pnl >= 0 ? 'kpi-value--profit' : 'kpi-value--loss'}`;
+                }
             }
             const totalBotsEl = document.getElementById('lb-total-bots');
             if (totalBotsEl) {
@@ -3142,6 +3220,8 @@
                     tbody.innerHTML = lbEmptyRow(11);
                 } else {
                     tbody.innerHTML = usdRows.map(bot => {
+                        // Each row's money in its own currency (the bot's account's)
+                        const ccy = bot.currency || rowCurrency(null);
                         const closedPnlClass = bot.closed_pnl_usd >= 0 ? 'pnl-positive' : 'pnl-negative';
                         const floatingPnlClass = bot.floating_pnl_usd > 0 ? 'pnl-positive' : (bot.floating_pnl_usd < 0 ? 'pnl-negative' : 'td-dim');
                         return `<tr>
@@ -3151,11 +3231,11 @@
                             ${lbTradesCell(bot)}
                             <td>
                                 <span class="pnl-chip ${bot.total_pnl_usd > 0 ? 'pnl-chip--profit' : (bot.total_pnl_usd < 0 ? 'pnl-chip--loss' : 'td-dim')}">
-                                    ${formatMoney(bot.total_pnl_usd, {signed: true})}
+                                    ${formatMoney(bot.total_pnl_usd, {signed: true, currency: ccy})}
                                 </span>
                             </td>
-                            <td class="font-mono ${closedPnlClass}">${formatMoney(bot.closed_pnl_usd)}</td>
-                            <td class="font-mono ${floatingPnlClass}">${formatMoney(bot.floating_pnl_usd)}</td>
+                            <td class="font-mono ${closedPnlClass}">${formatMoney(bot.closed_pnl_usd, {currency: ccy})}</td>
+                            <td class="font-mono ${floatingPnlClass}">${formatMoney(bot.floating_pnl_usd, {currency: ccy})}</td>
                             ${lbScoreCell(bot)}
                         </tr>`;
                     }).join('');
@@ -3268,9 +3348,10 @@
             return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
         }
 
-        // A figure in the chart's own unit: account currency for 'usd', R for risk units, /lot for per-lot
-        function lbCurveMoney(value, unit, compact) {
-            if (unit === 'usd') return formatMoney(value, {compact: !!compact});
+        // A figure in the chart's own unit: account currency for 'usd' (ccy: the line's own, when
+        // the scope mixes currencies), R for risk units, /lot for per-lot
+        function lbCurveMoney(value, unit, compact, ccy) {
+            if (unit === 'usd') return formatMoney(value, ccy === undefined ? {compact: !!compact} : {compact: !!compact, currency: ccy});
             const n = Number(value) || 0;
             const sign = n < 0 ? '-' : '';
             const abs = Math.abs(n);
@@ -3302,7 +3383,7 @@
                             backgroundColor: '#1e293b', titleColor: '#f0f0f0', bodyColor: '#a0a0a0',
                             callbacks: {
                                 title: items => items.length ? lbCurveDayFull(items[0].parsed.x) : '',
-                                label: item => `${item.dataset.label}: ${lbCurveMoney(item.parsed.y, lbCurveUnit)}`,
+                                label: item => `${item.dataset.label}: ${lbCurveMoney(item.parsed.y, lbCurveUnit, false, item.dataset.ccy)}`,
                                 // The step since the previous day is that day's own closed P&L
                                 afterLabel: item => {
                                     const points = item.dataset.data;
@@ -3310,42 +3391,61 @@
                                     if (!previous) return '';
                                     const delta = item.parsed.y - previous.y;
                                     if (!delta) return '';
-                                    return `Δ ${delta > 0 ? '+' : ''}${lbCurveMoney(delta, lbCurveUnit)}`;
+                                    return `Δ ${delta > 0 ? '+' : ''}${lbCurveMoney(delta, lbCurveUnit, false, item.dataset.ccy)}`;
                                 }
                             }
                         }
                     },
-                    scales: {
-                        x: {
-                            type: 'linear',
-                            grid: { display: false },
-                            ticks: {
-                                color: '#a0a0a0', maxRotation: 0, autoSkip: true, maxTicksLimit: 6,
-                                callback: value => lbCurveDay(value)
-                            }
-                        },
-                        y: {
-                            // A brighter line at zero makes profit and loss read at a glance
-                            grid: {
-                                color: ctx => (ctx.tick && ctx.tick.value === 0
-                                    ? 'rgba(148,163,184,0.45)' : 'rgba(64,64,64,0.28)')
-                            },
-                            ticks: { color: '#a0a0a0', callback: value => lbCurveMoney(value, lbCurveUnit, true) }
-                        }
-                    }
+                    scales: lbCurveScales([undefined])
                 }
             });
             return lbCurveChart;
         }
 
+        // The x axis plus one y axis per currency: y on the left, y1 on the right. A scope whose
+        // accounts are in different currencies draws each currency's lines against its own axis;
+        // any other scope has one axis (`undefined`: the page's currency, or the R/lot unit).
+        function lbCurveScales(axisCurrencies) {
+            const scales = {
+                x: {
+                    type: 'linear',
+                    grid: { display: false },
+                    ticks: {
+                        color: '#a0a0a0', maxRotation: 0, autoSkip: true, maxTicksLimit: 6,
+                        callback: value => lbCurveDay(value)
+                    }
+                }
+            };
+            axisCurrencies.forEach((ccy, i) => {
+                scales[i ? `y${i}` : 'y'] = {
+                    position: i % 2 ? 'right' : 'left',
+                    // A brighter line at zero makes profit and loss read at a glance
+                    grid: i ? { display: false } : {
+                        color: ctx => (ctx.tick && ctx.tick.value === 0
+                            ? 'rgba(148,163,184,0.45)' : 'rgba(64,64,64,0.28)')
+                    },
+                    ticks: { color: '#a0a0a0', callback: value => lbCurveMoney(value, lbCurveUnit, true, ccy) }
+                };
+            });
+            return scales;
+        }
+
         function renderBotPnlCurves(data) {
             const series = (data && data.series) || [];
             lbCurveUnit = (data && data.unit) || 'usd';
+            // Money lines in several currencies get an axis each; otherwise one axis in the
+            // lines' currency (the page's when the server names none)
+            const currencies = lbCurveUnit === 'usd' ? ((data && data.currencies) || []) : [];
+            const mixed = currencies.length > 1;
+            const axisCurrencies = mixed ? currencies
+                : [lbCurveUnit === 'usd' && data && data.currency ? data.currency : undefined];
+            const lineCurrency = s => (lbCurveUnit !== 'usd' ? undefined : (s.currency || axisCurrencies[0]));
+            const lineLabel = s => (s.bot_name || s.bot_id) + (mixed && s.currency ? ` (${s.currency})` : '');
             // Focus list mirrors the chart: every plotted bot with its final result
             const select = document.getElementById('lb-chart-bot');
             if (select) {
                 const options = ['<option value="">All bots</option>'].concat(series.map(s =>
-                    `<option value="${escapeHtml(s.bot_id)}">${escapeHtml(s.bot_name)} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit))}</option>`));
+                    `<option value="${escapeHtml(s.bot_id)}">${escapeHtml(lineLabel(s))} · ${escapeHtml(lbCurveMoney(s.net, lbCurveUnit, false, lineCurrency(s)))}</option>`));
                 select.innerHTML = options.join('');
                 // A focus that no longer has a curve (another account or period) falls back to all
                 lbChartBot = series.some(s => s.bot_id === lbChartBot) ? lbChartBot : '';
@@ -3354,7 +3454,8 @@
             const subtitle = document.getElementById('lb-chart-subtitle');
             if (subtitle) {
                 subtitle.textContent = lbCurveUnit === 'usd'
-                    ? 'Daily cumulative closed P&L in USD · same account scope and period as the ranking'
+                    ? `Daily cumulative closed P&L in ${mixed ? currencies.join(' and ') + ', each on its own axis'
+                        : (axisCurrencies[0] || (typeof displayCurrency !== 'undefined' && displayCurrency) || 'account currency')} · same account scope and period as the ranking`
                     : `Daily cumulative closed P&L per ${lbCurveUnit === 'risk' ? 'lot per stop pip' : 'lot'} · position size taken out`;
             }
             const chart = lbEnsureCurveChart();
@@ -3370,12 +3471,15 @@
                 return;
             }
             lbCurveEmpty(false);
+            chart.options.scales = lbCurveScales(axisCurrencies);
             chart.data.datasets = shown.map(s => {
                 // The colour follows the bot's place on the full curve list, so focusing one does
                 // not change the hue it had among the others
                 const color = LB_CURVE_COLORS[Math.max(0, series.indexOf(s)) % LB_CURVE_COLORS.length];
                 return {
-                    label: s.bot_name || s.bot_id,
+                    label: lineLabel(s),
+                    ccy: lineCurrency(s),
+                    yAxisID: mixed && currencies.indexOf(s.currency) > 0 ? `y${currencies.indexOf(s.currency)}` : 'y',
                     data: s.points.map(p => ({ x: p.t, y: p.v })),
                     borderColor: color,
                     backgroundColor: color + '22',
@@ -4262,7 +4366,7 @@
             chip.style.display = 'inline-flex';
             chip.innerHTML = `
                 <span>${isBuy ? 'BUY' : 'SELL'} ${escapeHtml(pos.volume)}L @ ${escapeHtml(pos.entry_price)}</span>
-                ${hasPnl ? `<span style="color:${pnlColor}; font-weight:700;">${formatMoney(pnlNum, {signed: true})} (${pnlSign}${(pnlPips||0).toFixed(1)}p)</span>` : ''}
+                ${hasPnl ? `<span style="color:${pnlColor}; font-weight:700;">${formatMoney(pnlNum, {signed: true, currency: rowCurrency(pos.account_id)})} (${pnlSign}${(pnlPips||0).toFixed(1)}p)</span>` : ''}
                 ${pos.sl_price ? `<span class="td-dim" style="font-size:0.68rem;">SL:${escapeHtml(pos.sl_price)}</span>` : ''}
                 ${pos.tp_price ? `<span class="td-dim" style="font-size:0.68rem;">TP:${escapeHtml(pos.tp_price)}</span>` : ''}
             `;

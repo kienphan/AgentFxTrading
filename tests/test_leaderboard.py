@@ -1107,7 +1107,7 @@ def test_pnl_chart_maps_series_to_datasets(tmp_path):
     html = DASHBOARD.read_text(encoding="utf-8")
     functions = [_dashboard_function(html, name) for name in
                  ("escapeHtml", "formatMoney", "lbCurveEmpty", "lbCurveDay", "lbCurveDayFull",
-                  "lbCurveMoney", "lbEnsureCurveChart", "renderBotPnlCurves")]
+                  "lbCurveMoney", "lbEnsureCurveChart", "lbCurveScales", "renderBotPnlCurves")]
     data = {"unit": "usd", "series": [
         {"bot_id": "A", "bot_name": "Bot A", "net": 20.0, "basis": "usd",
          "points": [{"t": 1788231600000, "v": 0.0}, {"t": 1788318000000, "v": 20.0}]},

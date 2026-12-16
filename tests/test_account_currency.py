@@ -269,3 +269,121 @@ def test_dashboard_has_no_hardcoded_dollar_amounts():
     html = DASHBOARD.read_text(encoding="utf-8")
     for pattern in ("$${", "'$' +", '"$0.00"', "'$0.00'", "${{ "):
         assert pattern not in html, f"hardcoded dollar sign left in the dashboard: {pattern!r}"
+
+
+# --- a scope mixing currencies: charts, leaderboard and rows ------------------------------------
+
+def _add_closed(path, bot_id, account_id, pnl, day="2026-12-02"):
+    from app.db import get_db_connection
+    conn = get_db_connection(path)
+    conn.execute(
+        "INSERT INTO positions (bot_id, symbol, side, volume, entry_price, entry_time, exit_time, exit_price, pnl, status, account_id)"
+        " VALUES (?, 'USDJPY', 'BUY', 0.1, 1.0, ?, ?, 1.0, ?, 'closed', ?)",
+        (bot_id, f"{day} 01:00:00", f"{day} 02:00:00", pnl, account_id))
+    conn.commit()
+    conn.close()
+
+
+def test_daily_pnl_history_carries_each_currency(mixed_db):
+    history = mixed_db.get_daily_pnl_history(30, "demo")
+    today = datetime.now(timezone.utc).date().isoformat()
+    by_day = {str(d["date"]): d for d in history}
+    assert by_day["2026-12-01"]["by_currency"] == {"JPY": -300.0, "USD": -2.25}
+    assert by_day[today]["by_currency"] == {"JPY": 1200.0, "USD": 4.5}
+    assert by_day[today]["trades"] == 2
+    # One account: one currency
+    assert {c for d in mixed_db.get_daily_pnl_history(30, "demo-10148314") for c in d["by_currency"]} == {"USD"}
+    curve = mixed_db.get_cumulative_equity_curve(30, "demo")
+    assert curve[-1]["cum_by_currency"] == {"JPY": 900.0, "USD": 2.25}
+
+
+def test_leaderboard_of_a_mixed_scope_never_adds_yen_to_dollars(mixed_db, tmp_path):
+    from app.leaderboard import compute_bot_leaderboard
+    path = str(tmp_path / "mixed.db")
+    _add_closed(path, "jp-bot", "demo-10145449", 5000.0)
+    _add_closed(path, "us-bot", "demo-10148314", 30.0)
+
+    lb = compute_bot_leaderboard("demo", db_path=path)
+    rows = {(r["bot_id"], r["currency"]): r for r in lb["rankings"]}
+    # Bot "b" traded on both accounts: a money row per currency, each with its own P&L
+    assert rows[("b", "JPY")]["total_pnl_usd"] == 900.0
+    assert rows[("b", "USD")]["total_pnl_usd"] == 2.25
+    assert set(rows) == {("b", "JPY"), ("b", "USD"), ("jp-bot", "JPY"), ("us-bot", "USD")}
+    # Ranked within each currency, one currency after the other
+    assert [(r["currency"], r["rank"]) for r in lb["rankings"]] == [("JPY", 1), ("JPY", 2), ("USD", 1), ("USD", 2)]
+    assert lb["currency"] is None and lb["fleet_total_pnl_usd"] is None and lb["top_performer"] is None
+    assert lb["fleet_pnl_by_currency"] == [{"currency": "JPY", "total_pnl": 5900.0},
+                                           {"currency": "USD", "total_pnl": 32.25}]
+    assert sorted(t["currency"] for t in lb["top_performers"]) == ["JPY", "USD"]
+    # Bots, not money rows; the lot-neutral ranking counts risk units, one row per bot
+    assert lb["total_bots"] == 3 and len(lb["lot_neutral"]["rankings"]) == 3
+    assert lb["fleet_total_trades"] == 6
+
+
+def test_leaderboard_of_one_account_keeps_one_figure(mixed_db, tmp_path):
+    from app.leaderboard import compute_bot_leaderboard
+    lb = compute_bot_leaderboard("demo-10148314", db_path=str(tmp_path / "mixed.db"))
+    assert lb["currency"] == "USD" and lb["fleet_total_pnl_usd"] == 2.25
+    assert lb["fleet_pnl_by_currency"] == [{"currency": "USD", "total_pnl": 2.25}]
+    assert [r["currency"] for r in lb["rankings"]] == ["USD"]
+    assert lb["top_performers"] == [lb["top_performer"]]
+
+
+def test_pnl_curves_of_a_mixed_scope_have_a_line_per_currency(mixed_db, tmp_path):
+    from app.leaderboard import compute_bot_pnl_curves
+    path = str(tmp_path / "mixed.db")
+    curves = compute_bot_pnl_curves("demo", db_path=path, period="all")
+    assert curves["currencies"] == ["JPY", "USD"] and curves["currency"] is None
+    assert sorted((s["bot_id"], s["currency"], s["net"]) for s in curves["series"]) == [
+        ("b", "JPY", 900.0), ("b", "USD", 2.25)]
+    lot = compute_bot_pnl_curves("demo", db_path=path, period="all", basis="lot")
+    assert [s["currency"] for s in lot["series"]] == [None]          # risk units: one line per bot
+
+
+def test_dashboard_rows_show_money_in_their_own_account_currency(mixed_db):
+    from fastapi.testclient import TestClient
+    from app.server import app
+    html = TestClient(app).get("/demo/dashboard").text
+    # Recent Trades of a mixed scope: the JPY account's loss in yen, the USD account's in dollars
+    assert "-¥300" in html and "-$2.25" in html
+    assert "-300.00" not in html and ">-2.25<" not in html
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_js_rows_charts_and_ranking_keep_currencies_apart(tmp_path):
+    src = DASHBOARD.read_text(encoding="utf-8")
+    fns = "\n".join(_js_function(src, name) for name in (
+        "formatMoney", "rowCurrency", "escapeHtml", "pnlCellHtml", "sltpLineHtml", "sltpCellHtml",
+        "dailyPnlSeries", "lbSortValue", "lbCurrencyGroup", "lbSortedRows"))
+    script = tmp_path / "rows.js"
+    script.write_text(
+        "var displayCurrency = null;\n"
+        "var ACCOUNT_CURRENCY = {'demo-jp': 'JPY', 'demo-us': 'USD'};\n"
+        "const LB_TIER_ORDER = {};\n"
+        "let lbSorts = {usd: {key: 'total_pnl_usd', dir: 'desc'}, lot: null};\n" + fns + """
+const out = {};
+out.jpCell = pnlCellHtml(1200, 12.5, rowCurrency('demo-jp'));
+out.usCell = pnlCellHtml(-2.25, -3, rowCurrency('demo-us'));
+out.sltp = sltpCellHtml({sl_price: 150.1, sl_pnl: -800, tp_price: 151, tp_pnl: 1600}, true, rowCurrency('demo-jp'));
+out.unknown = rowCurrency('demo-x');
+out.series = dailyPnlSeries([
+    {date: 'd1', pnl: 1197.75, by_currency: {JPY: 1200, USD: -2.25}},
+    {date: 'd2', pnl: 10, by_currency: {USD: 10}}]);
+out.single = dailyPnlSeries([{date: 'd1', pnl: 5, by_currency: {USD: 5}}]);
+out.sorted = lbSortedRows([
+    {bot_id: 'a', rank: 1, currency: 'USD', total_pnl_usd: 40, total_trades: 1},
+    {bot_id: 'b', rank: 1, currency: 'JPY', total_pnl_usd: 900, total_trades: 1},
+    {bot_id: 'c', rank: 2, currency: 'USD', total_pnl_usd: 50, total_trades: 1},
+    {bot_id: 'd', rank: 2, currency: 'JPY', total_pnl_usd: 5000, total_trades: 1}], 'usd').map(r => r.bot_id);
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    run = subprocess.run([shutil.which("node"), str(script)], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    out = json.loads(run.stdout)
+    assert "+¥1,200" in out["jpCell"] and "-$2.25" in out["usCell"]
+    assert "-¥800" in out["sltp"] and "+¥1,600" in out["sltp"]
+    assert out["unknown"] is None                       # mixed page, unknown account: bare number
+    assert out["series"] == [{"ccy": "JPY", "values": [1200, 0]}, {"ccy": "USD", "values": [-2.25, 10]}]
+    assert out["single"] == [{"ccy": "USD", "values": [5]}]
+    # Sorted by Net P&L inside each currency, never yen against dollars
+    assert out["sorted"] == ["d", "b", "c", "a"]

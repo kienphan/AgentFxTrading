@@ -260,6 +260,65 @@ def test_a_polling_owner_gets_the_command_not_another_bot(fake_docker, polling, 
     assert len(_poll(NAME)["commands"]) == 1 and _poll(OTHER_BOT)["commands"] == []
 
 
+ADOPTER = "cbot-test-manual-xauusd-re2"
+OLD_BOT_ID = "xauusd_orb_old"
+
+
+@pytest.fixture
+def adopter():
+    """An OrbRE2Bot that took over the positions of a renamed predecessor (AdoptedBotIds), polling."""
+    pm = get_portfolio_manager()
+    pm.delete_cbot_config(ADOPTER)
+    assert pm.add_cbot_config(ADOPTER, "re2 adopting the old orb",
+                              f'docker run -d --name {ADOPTER} img run /workspace/cBot/OrbRE2Bot.algo '
+                              f'--BotId={ADOPTER} --AdoptedBotIds="{OLD_BOT_ID},other_old"')
+    _poll(ADOPTER)
+    yield ADOPTER
+    pm.delete_cbot_config(ADOPTER)
+
+
+@pytest.mark.parametrize("route, payload", [("close", None), ("levels", {"sl_price": 1990.0})])
+def test_an_adopted_position_goes_to_the_bot_that_adopted_it(fake_docker, adopter, cleanup_positions,
+                                                              route, payload):
+    """The position keeps the predecessor's bot id; the bot polling under its new id manages it."""
+    row_id = _open_position(ctrader_id=900033, bot_id=OLD_BOT_ID)
+    body = client.post(f"/api/positions/{row_id}/{route}", json=payload).json()
+    assert body["success"] is True and body["bot_id"] == ADOPTER
+    assert len(_poll(ADOPTER)["commands"]) == 1
+
+
+def test_an_adopted_position_goes_to_the_adopter_while_the_old_bot_is_stopped(
+        fake_docker, adopter, cleanup_positions, monkeypatch):
+    pm = get_portfolio_manager()
+    old_name = "cbot-test-manual-xauusd-old"
+    pm.delete_cbot_config(old_name)
+    assert pm.add_cbot_config(old_name, "the renamed predecessor, stopped",
+                              f'docker run -d --name {old_name} img run /workspace/cBot/OrbBot.algo '
+                              f'--BotId={OLD_BOT_ID}')
+    try:
+        monkeypatch.setattr(fake_docker, "get_container_status",
+                            lambda name: {"status": "exited" if name == old_name else "running"})
+        row_id = _open_position(ctrader_id=900034, bot_id=OLD_BOT_ID)
+        body = client.post(f"/api/positions/{row_id}/close").json()
+        assert body["success"] is True and body["bot_id"] == ADOPTER
+    finally:
+        pm.delete_cbot_config(old_name)
+
+
+def test_an_adopter_that_is_not_polling_is_refused(fake_docker, adopter, cleanup_positions, monkeypatch):
+    row_id = _open_position(ctrader_id=900035, bot_id=OLD_BOT_ID)
+    monkeypatch.setattr(dashboard_module, "command_queue", CommandQueue())   # no poll from it yet
+    r = client.post(f"/api/positions/{row_id}/close")
+    assert r.status_code == 409 and ADOPTER in r.json()["message"]
+
+
+def test_adopted_ids_are_read_from_the_run_command():
+    adopted = dashboard_module._adopted_bot_ids
+    assert adopted({"run_command": "run Bot.algo --AdoptedBotIds=us30_orb --BotId=x"}) == {"us30_orb"}
+    assert adopted({"run_command": 'run Bot.algo --AdoptedBotIds="a, b" --BotId=x'}) == {"a", "b"}
+    assert adopted({"run_command": "run Bot.algo --BotId=x"}) == set()
+
+
 @pytest.mark.parametrize("route, payload", [("close", None), ("levels", {"sl_price": 1990.0})])
 def test_a_manual_position_is_refused(fake_docker, other_bot, cleanup_positions, route, payload):
     """No bot owns it, so no bot is asked: it is closed or changed in cTrader."""

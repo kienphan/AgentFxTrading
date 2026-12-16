@@ -203,7 +203,9 @@ def test_one_position_and_one_signal_per_session_by_default():
 def test_nothing_opens_after_the_session_ends():
     assert "if (_sessionInvalidated || _eodFlattened) return;" in SOURCE
     assert "if (closed.OpenTime >= EodFlattenUtc(closed.OpenTime)) return;" in SOURCE
-    assert "FlattenAll(\"End of session\");" in SOURCE
+    # Retried every 10 s until the bot is flat (418e258): the session counts as flattened only then.
+    assert "if (FlattenAll(\"End of session\"))" in SOURCE
+    assert "_eodFlattened = true;" in SOURCE
 
 
 def test_the_session_clock_follows_us_dst_like_the_other_session_bots():
