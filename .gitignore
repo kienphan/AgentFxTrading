@@ -87,3 +87,4 @@ research/
 docs/*
 !docs/screenshots/
 !docs/docker-instances.md
+!docs/vanphuc-org-scalp.md
