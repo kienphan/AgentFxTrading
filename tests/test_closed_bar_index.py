@@ -25,7 +25,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 JUDAS = (ROOT / "cBot" / "AsianRangeJudasSweepBot.cs").read_text(encoding="utf-8")
 FLOWRSI = (ROOT / "cBot" / "FlowRsiBot.cs").read_text(encoding="utf-8")
-BOTS = {"judas": JUDAS, "flowrsi": FLOWRSI}
+ORB = (ROOT / "cBot" / "OrbBot.cs").read_text(encoding="utf-8")
+ORB_RE2 = (ROOT / "cBot" / "OrbRE2Bot.cs").read_text(encoding="utf-8")
+BOTS = {"judas": JUDAS, "flowrsi": FLOWRSI, "orb": ORB, "orb_re2": ORB_RE2}
 
 
 def _method(src: str, signature: str) -> str:
@@ -122,6 +124,20 @@ def test_flowrsi_evaluates_the_closed_bar():
     body = _method(FLOWRSI, "private void EvaluateStrategySignals(")
     assert "int index = ClosedBarIndex();" in body
     assert "Count - 1" not in body
+
+
+# --- OrbBot ------------------------------------------------------------------------------
+
+def test_orb_resolves_the_closed_bar_in_onbarclosed():
+    body = _method(ORB, "protected override void OnBarClosed()")
+    assert "var closed = Bars[ClosedBarIndex()];" in body
+    assert "Bars.Last(1)" not in body
+
+
+def test_orb_re2_resolves_the_closed_bar_in_onbarclosed():
+    body = _method(ORB_RE2, "protected override void OnBarClosed()")
+    assert "var closed = Bars[ClosedBarIndex()];" in body
+    assert "Bars.Last(1)" not in body
 
 
 # --- MtfChartBot --------------------------------------------------------------------------

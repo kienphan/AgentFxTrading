@@ -375,7 +375,10 @@ namespace cAlgo.Robots
         protected override void OnBarClosed()
         {
             // Only the OR window is bar-driven; every entry decision is made on ticks.
-            var closed = Bars.Last(1);
+            // Inside OnBarClosed the last bar is not reliably the just-closed one: cTrader omits
+            // the new bar per its docs, but live it is sometimes already there (2026-09-23).
+            // Resolve it by time (see ClosedBarIndex) before touching OHLC.
+            var closed = Bars[ClosedBarIndex()];
             _lastBarHandled = closed.OpenTime;
             _lastTickAt = Server.Time;
             RollOverSessionIfNeeded(closed.OpenTime);
@@ -390,6 +393,41 @@ namespace cAlgo.Robots
             Positions.Closed -= OnPositionClosed;
             Print($"[RE2] Stopped on {SymbolName}.");
             _httpClient?.Dispose();
+        }
+
+        #endregion
+
+        #region Closed bar
+
+        /// <summary>Index of the bar that has just closed. Inside OnBarClosed the last bar is
+        /// normally the one that closed (the newly opened bar is omitted from Bars), but live it
+        /// can already be the new forming bar (2026-09-23: 14/15 FlowRSI bots and half the Judas
+        /// bots saw the one-tick bar at LastBar). A bar whose full span has not elapsed on the
+        /// server clock is still forming, so the closed one is the bar before it.</summary>
+        private int ClosedBarIndex()
+        {
+            int last = Bars.Count - 1;
+            if (last > 0 && Bars[last].OpenTime + BarSpan() > Server.Time)
+                return last - 1;
+            return last;
+        }
+
+        private TimeSpan _barSpan = TimeSpan.Zero;
+
+        /// <summary>Bar width, as the smallest gap between recent open times (weekends and
+        /// holidays only widen a gap).</summary>
+        private TimeSpan BarSpan()
+        {
+            if (_barSpan > TimeSpan.Zero) return _barSpan;
+            var span = TimeSpan.MaxValue;
+            for (int i = Math.Max(1, Bars.Count - 50); i < Bars.Count; i++)
+            {
+                var gap = Bars[i].OpenTime - Bars[i - 1].OpenTime;
+                if (gap > TimeSpan.Zero && gap < span) span = gap;
+            }
+            if (span == TimeSpan.MaxValue) return TimeSpan.FromMinutes(15);
+            _barSpan = span;
+            return span;
         }
 
         #endregion

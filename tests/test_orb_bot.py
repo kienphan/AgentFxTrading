@@ -135,7 +135,7 @@ def test_the_breakout_is_a_closed_bar_beyond_the_range_plus_the_buffer():
     assert "bool longConfirm = closed.Close > _orHigh + buffer;" in SOURCE
     assert "bool shortConfirm = closed.Close < _orLow - buffer;" in SOURCE
     # Signal work happens on the closed-bar event; OnTick only carries the end-of-day flatten.
-    assert "var closed = Bars.Last(1);" in SOURCE
+    assert "var closed = Bars[ClosedBarIndex()];" in SOURCE
 
 
 def test_a_narrow_range_skips_the_session_instead_of_trading_noise():
