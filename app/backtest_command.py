@@ -36,8 +36,9 @@ STRATEGY_BY_ALGO = {
     "AiAgentBot.algo": "tms_orb",
     "TurtleBot.algo": "turtle",
     "OrbBot.algo": "orb",
+    "OrbRE2Bot.algo": "orb_re2",
 }
-SUPPORTED_STRATEGIES = {"flowrsi", "turtle", "orb"}
+SUPPORTED_STRATEGIES = {"flowrsi", "turtle", "orb", "orb_re2"}
 UNSUPPORTED_REASON = "Judas/TMS+ORB enter only through the AI; backtest mode not implemented yet"
 DATA_MODES = ("ticks", "m1")
 
@@ -76,6 +77,11 @@ LOCKED_PARAMS: Dict[str, Dict[str, str]] = {
         "ApiUrl": DISABLED_URL,
         "AiReportUrl": DISABLED_URL,
         "CommandPollMs": "0",                 # dashboard commands are for live bots only
+    },
+    "orb_re2": {
+        "ApiUrl": DISABLED_URL,
+        "AiReportUrl": DISABLED_URL,
+        "CommandPollMs": "0",
     },
 }
 # Never passed to a backtest container, whatever the bot's command says.
@@ -220,7 +226,9 @@ def build_container_spec(job: Dict, project_root: Path, ctrader_home: Path) -> D
     ]
     if job["data_mode"] == "m1":
         command.append(f"--spread={_num(job['spread_pips'])}")
-    command += [f"--data-dir={CACHE_DIR}", f"--balance={_num(job['balance'])}", "--commission-auto",
+    # The CLI exposes --commission=<value>, not --commission-auto: the latter is parsed as an
+    # unknown custom parameter and fails the run.
+    command += [f"--data-dir={CACHE_DIR}", f"--balance={_num(job['balance'])}",
                 f"--report-json={REPORT_PATH}", "--full-access", "--exit-on-stop"]
     command += [f"--{k}={v}" for k, v in (job.get("params") or {}).items()
                 if k not in locked and k not in DROPPED_PARAMS]

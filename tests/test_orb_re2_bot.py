@@ -7,9 +7,15 @@ that separate RE2 from the shipped OrbBot — an entry that fires on the TICK in
 bar, the daily trend filter, the whipsaw guard, the ATR band and the anti-extension gate — plus
 the OR/SL/TP plumbing it inherits in spirit from OrbBot.
 """
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app import backtest_command as bc  # noqa: E402
+
 SOURCE = (ROOT / "cBot" / "OrbRE2Bot.cs").read_text(encoding="utf-8")
 
 # Header comments cite the Python reference and explain the deltas; only executable lines matter
@@ -21,6 +27,37 @@ def _idx(needle: str) -> int:
     pos = SOURCE.find(needle)
     assert pos >= 0, needle
     return pos
+
+
+# --- wiring into the backtest page --------------------------------------------------------
+
+def test_the_algo_is_a_supported_backtest_strategy():
+    assert bc.STRATEGY_BY_ALGO["OrbRE2Bot.algo"] == "orb_re2"
+    assert "orb_re2" in bc.SUPPORTED_STRATEGIES
+
+
+def test_locked_params_switch_the_reporting_endpoints_and_command_poll_off():
+    assert bc.locked_params("orb_re2", 12) == {
+        "BotId": "bt-12", "AccountLabel": "backtest",
+        "ApiUrl": bc.DISABLED_URL, "AiReportUrl": bc.DISABLED_URL, "CommandPollMs": "0",
+    }
+
+
+def test_an_orb_re2_container_is_a_supported_source(tmp_path):
+    project, ctrader = tmp_path / "project", tmp_path / "ctrader"
+    (project / "cBot").mkdir(parents=True)
+    (project / "cBot" / "OrbRE2Bot.algo").write_bytes(b"algo")
+    (ctrader / "ctrader_data").mkdir(parents=True)
+    (ctrader / "ctrader_data" / "ctid_demo-orb-re2_pwd").write_text("pw")
+    command = (
+        "docker run -d --network host img run /workspace/cBot/OrbRE2Bot.algo "
+        "--ctid=trader@example.com --pwd-file=/root/ctrader_data/ctid_demo-orb-re2_pwd "
+        "--account=10115236 --symbol=USDJPY --period=m15 --full-access "
+        "--BotId=demo --OpeningRangeMinutes=15"
+    )
+    row = bc.describe_source("cbot-demo-orb-re2", command, project, ctrader)
+    assert row == {"name": "cbot-demo-orb-re2", "strategy": "orb_re2", "symbol": "USDJPY",
+                   "period": "m15", "account_label": "", "supported": True, "reason": ""}
 
 
 # --- the tick entry path (the headline difference from OrbBot) ----------------------------
