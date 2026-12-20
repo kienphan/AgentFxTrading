@@ -258,14 +258,18 @@ namespace cAlgo.Robots
 
         private void EnsureLevels()
         {
-            if (_levelsBarIndex == Bars.Count) return;
+            // Key on the resolved closed bar, not Bars.Count: when OnBarClosed runs before the
+            // new forming bar is appended, Count is unchanged and a Count-keyed cache would
+            // serve levels from the previous closed bar.
+            int closedIndex = LastClosedIndex;
+            if (_levelsBarIndex == closedIndex) return;
 
             _n = WilderAtr(AtrPeriod);
             _entryHigh = HighestHigh(EntryChannelPeriod);
             _entryLow = LowestLow(EntryChannelPeriod);
             _exitHigh = HighestHigh(ExitChannelPeriod);
             _exitLow = LowestLow(ExitChannelPeriod);
-            _levelsBarIndex = Bars.Count;
+            _levelsBarIndex = closedIndex;
         }
 
         #endregion

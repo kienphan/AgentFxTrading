@@ -2233,6 +2233,11 @@ namespace cAlgo.Robots
             }
 
             dollarRisk = units * perUnitRisk;
+            if (!RiskSizingEnabled && MaxDollarRiskPerTrade > 0 && dollarRisk > MaxDollarRiskPerTrade * 1.05)
+            {
+                refusal = $"fixed lots risk ${F(dollarRisk)} > ${F(MaxDollarRiskPerTrade)}";
+                return 0;
+            }
             return units;
         }
 

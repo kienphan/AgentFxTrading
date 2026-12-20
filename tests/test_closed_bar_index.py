@@ -165,6 +165,16 @@ def test_turtle_channels_use_the_resolved_closed_bar():
     assert "Bars.Count - 2" not in TURTLE
 
 
+def test_turtle_level_cache_is_keyed_by_the_resolved_closed_bar():
+    # OnBarClosed can run before the new forming bar is appended: Bars.Count is then still the
+    # previous count, so a Count-keyed cache would reuse levels from the bar before the close.
+    body = _method(TURTLE, "private void EnsureLevels()")
+    assert "int closedIndex = LastClosedIndex;" in body
+    assert "if (_levelsBarIndex == closedIndex) return;" in body
+    assert "_levelsBarIndex = closedIndex;" in body
+    assert "_levelsBarIndex = Bars.Count" not in body
+
+
 def test_matrix_evaluates_the_closed_bar_in_onbarclosed():
     body = _method(MATRIX, "protected override void OnBarClosed()")
     assert "int index = ClosedBarIndex();" in body

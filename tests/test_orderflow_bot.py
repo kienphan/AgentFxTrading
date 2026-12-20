@@ -155,6 +155,11 @@ def test_sizing_uses_pip_value_and_dollar_cap():
     assert "private double VolumeForRisk(double slPips" in SOURCE
     assert "double perUnitRisk = slPips * Symbol.PipValue;" in SOURCE
     assert "MaxDollarRiskPerTrade" in SOURCE
+    start = SOURCE.index("private double VolumeForRisk(double slPips")
+    end = SOURCE.index("private void ManageOpenPosition", start)
+    body = SOURCE[start:end]
+    assert "!RiskSizingEnabled && MaxDollarRiskPerTrade > 0" in body
+    assert "dollarRisk > MaxDollarRiskPerTrade * 1.05" in body
     assert "Symbol.NormalizeVolumeInUnits" in SOURCE
 
 

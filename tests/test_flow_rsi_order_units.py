@@ -78,3 +78,8 @@ def test_calculate_dynamic_volume_handles_fixed_lots_and_max_allowed_lots():
     assert "if (MaxAllowedLots > 0)" in body
     assert "Symbol.NormalizeVolumeInUnits(FixedLots * Symbol.LotSize)" in body
     assert "Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize)" in body
+    fixed_start = body.index("if (FixedLots > 0)")
+    fixed_end = body.index("double equityRiskAmount", fixed_start)
+    fixed = body[fixed_start:fixed_end]
+    assert "if (MaxAllowedLots > 0)" in fixed
+    assert "if (fixedUnits > maxFixedUnits) fixedUnits = maxFixedUnits;" in fixed

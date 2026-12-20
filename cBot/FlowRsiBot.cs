@@ -1847,6 +1847,11 @@ namespace cAlgo.Robots
             if (FixedLots > 0)
             {
                 double fixedUnits = Symbol.NormalizeVolumeInUnits(FixedLots * Symbol.LotSize);
+                if (MaxAllowedLots > 0)
+                {
+                    double maxFixedUnits = Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize);
+                    if (fixedUnits > maxFixedUnits) fixedUnits = maxFixedUnits;
+                }
                 if (fixedUnits < Symbol.VolumeInUnitsMin) fixedUnits = Symbol.VolumeInUnitsMin;
                 if (fixedUnits > Symbol.VolumeInUnitsMax) fixedUnits = Symbol.VolumeInUnitsMax;
 

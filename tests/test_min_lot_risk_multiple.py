@@ -58,6 +58,31 @@ def test_aiagent_refuses_the_entry_before_the_order():
     assert src.rindex("if (volume < Symbol.VolumeInUnitsMin) volume = Symbol.VolumeInUnitsMin;", 0, check_idx) > 0
 
 
+def _brace_block(src: str, start: int) -> str:
+    open_idx = src.index("{", start)
+    depth = 0
+    for i in range(open_idx, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_idx : i + 1]
+    raise AssertionError("Unbalanced braces")
+
+
+def test_aiagent_fixed_lots_respect_caps_before_the_order():
+    src = _src("AiAgentBot.cs")
+    order_idx = src.index('ExecuteMarketOrder(tradeType, SymbolName, volume, "AI_Agent"')
+    fixed_idx = src.rindex("if (FixedLots > 0)", 0, order_idx)
+    fixed = _brace_block(src, fixed_idx)
+    assert "MaxAllowedLots" in fixed
+    assert "FixedLotsExceedsCap" in fixed
+    assert "MaxDollarRiskPerTrade" in fixed
+    assert "ExceedsMaxDollarRisk" in fixed
+    assert "return;" in fixed
+
+
 def test_flowrsi_sizing_returns_zero_above_the_multiple():
     body = _method_body("FlowRsiBot.cs", "private double CalculateDynamicVolumeInUnits(double slPips)")
     clamp_idx = body.index("if (normalizedUnits < Symbol.VolumeInUnitsMin)")

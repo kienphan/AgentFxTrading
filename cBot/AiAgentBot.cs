@@ -2597,7 +2597,25 @@ namespace cAlgo.Robots
                 volume = Symbol.NormalizeVolumeInUnits(FixedLots * Symbol.LotSize, RoundingMode.Down);
                 if (volume < Symbol.VolumeInUnitsMin) volume = Symbol.VolumeInUnitsMin;
                 if (volume > Symbol.VolumeInUnitsMax) volume = Symbol.VolumeInUnitsMax;
+
+                if (effectiveMaxLots > 0)
+                {
+                    double maxUnits = Symbol.NormalizeVolumeInUnits(effectiveMaxLots * Symbol.LotSize, RoundingMode.Down);
+                    if (volume > maxUnits)
+                    {
+                        if (ShowLogs) Print($"[Guardrail] Blocked: FixedLots {FixedLots:F2} ({volume / Symbol.LotSize:F2} lots) exceeds MaxAllowedLots {effectiveMaxLots:F2}.");
+                        _ = ReportGuardrailBlockedAsync("FixedLotsExceedsCap", $"Fixed {volume / Symbol.LotSize:F2} lots > MaxAllowedLots {effectiveMaxLots:F2}");
+                        return;
+                    }
+                }
+
                 finalDollarRisk = volume * slPips * Symbol.PipValue;
+                if (MaxDollarRiskPerTrade > 0 && finalDollarRisk > MaxDollarRiskPerTrade * 1.05)
+                {
+                    if (ShowLogs) Print($"[Guardrail] Blocked: Fixed {volume / Symbol.LotSize:F2} lots risks ${finalDollarRisk:F2} > MaxDollarRisk ${MaxDollarRiskPerTrade:F2}.");
+                    _ = ReportGuardrailBlockedAsync("ExceedsMaxDollarRisk", $"Fixed order risk ${finalDollarRisk:F2} > max ${MaxDollarRiskPerTrade:F2}");
+                    return;
+                }
             }
             else
             {
