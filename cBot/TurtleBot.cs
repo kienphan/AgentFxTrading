@@ -169,8 +169,38 @@ namespace cAlgo.Robots
 
         #region Turtle maths
 
-        /// <summary>The bar index of the last CLOSED bar (Count-1 is the one still forming).</summary>
-        private int LastClosedIndex => Bars.Count - 2;
+        /// <summary>The bar index of the last CLOSED bar.</summary>
+        private int LastClosedIndex => ClosedBarIndex();
+
+        /// <summary>Index of the bar that has just closed. Inside OnBarClosed the last bar is
+        /// normally the one that closed (the newly opened bar is omitted from Bars), but live it
+        /// can already be the new forming bar (2026-09-23). A bar whose full span has not elapsed
+        /// on the server clock is still forming, so the closed one is the bar before it.</summary>
+        private int ClosedBarIndex()
+        {
+            int last = Bars.Count - 1;
+            if (last > 0 && Bars[last].OpenTime + BarSpan() > Server.Time)
+                return last - 1;
+            return last;
+        }
+
+        private TimeSpan _barSpan = TimeSpan.Zero;
+
+        /// <summary>Bar width, as the smallest gap between recent open times (weekends and
+        /// holidays only widen a gap).</summary>
+        private TimeSpan BarSpan()
+        {
+            if (_barSpan > TimeSpan.Zero) return _barSpan;
+            var span = TimeSpan.MaxValue;
+            for (int i = Math.Max(1, Bars.Count - 50); i < Bars.Count; i++)
+            {
+                var gap = Bars[i].OpenTime - Bars[i - 1].OpenTime;
+                if (gap > TimeSpan.Zero && gap < span) span = gap;
+            }
+            if (span == TimeSpan.MaxValue) return TimeSpan.FromDays(1);
+            _barSpan = span;
+            return span;
+        }
 
         private bool HasWarmup => Bars.Count >= Math.Max(EntryChannelPeriod, AtrPeriod) + 3;
 

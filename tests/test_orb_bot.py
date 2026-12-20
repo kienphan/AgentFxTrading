@@ -309,6 +309,6 @@ def test_the_range_is_finalized_from_a_tick_not_one_bar_late():
     # window ended. Finalizing on a tick is still bar-safe: a bar past the window has closed.
     assert "private void TryFinalizeOrFromTick()" in SOURCE
     assert "TryFinalizeOrFromTick();" in SOURCE
-    assert "var lastClosed = Bars.Last(1);" in SOURCE
+    assert "var lastClosed = Bars[ClosedBarIndex()];" in SOURCE
     assert "if (lastClosed.OpenTime < end) return;" in SOURCE
     assert "FinalizeOr();" in SOURCE

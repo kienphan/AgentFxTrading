@@ -304,7 +304,7 @@ def test_the_range_is_finalized_from_a_tick_not_one_bar_late():
     assert "private void TryFinalizeOrFromTick()" in SOURCE
     assert "TryFinalizeOrFromTick();" in SOURCE
     assert "if (Server.Time < end) return;              // window still open" in SOURCE
-    assert "var lastClosed = Bars.Last(1);" in SOURCE
+    assert "var lastClosed = Bars[ClosedBarIndex()];" in SOURCE
     assert "if (lastClosed.OpenTime < end) return;      // the bar past the window has not closed yet" in SOURCE
     assert "FinalizeOr();" in SOURCE
 

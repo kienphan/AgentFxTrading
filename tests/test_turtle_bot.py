@@ -122,8 +122,8 @@ def test_the_cap_is_still_one_year_for_intraday_bots():
 # --- the rules themselves ----------------------------------------------------------------
 
 def test_channels_and_n_are_measured_on_closed_bars_only():
-    # Bars.Count-1 is the bar still forming: no level a live order can rest on may move with it.
-    assert "private int LastClosedIndex => Bars.Count - 2;" in SOURCE
+    # The forming bar never sets a level a live order rests on; the index is resolved by time.
+    assert "private int LastClosedIndex => ClosedBarIndex();" in SOURCE
 
 
 def test_n_is_wilders_atr_not_a_simple_average():

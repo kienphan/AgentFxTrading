@@ -27,7 +27,11 @@ JUDAS = (ROOT / "cBot" / "AsianRangeJudasSweepBot.cs").read_text(encoding="utf-8
 FLOWRSI = (ROOT / "cBot" / "FlowRsiBot.cs").read_text(encoding="utf-8")
 ORB = (ROOT / "cBot" / "OrbBot.cs").read_text(encoding="utf-8")
 ORB_RE2 = (ROOT / "cBot" / "OrbRE2Bot.cs").read_text(encoding="utf-8")
-BOTS = {"judas": JUDAS, "flowrsi": FLOWRSI, "orb": ORB, "orb_re2": ORB_RE2}
+TURTLE = (ROOT / "cBot" / "TurtleBot.cs").read_text(encoding="utf-8")
+MATRIX = (ROOT / "cBot" / "MatrixBot.cs").read_text(encoding="utf-8")
+AI_AGENT = (ROOT / "cBot" / "AiAgentBot.cs").read_text(encoding="utf-8")
+BOTS = {"judas": JUDAS, "flowrsi": FLOWRSI, "orb": ORB, "orb_re2": ORB_RE2,
+        "turtle": TURTLE, "matrix": MATRIX, "ai_agent": AI_AGENT}
 
 
 def _method(src: str, signature: str) -> str:
@@ -138,6 +142,41 @@ def test_orb_re2_resolves_the_closed_bar_in_onbarclosed():
     body = _method(ORB_RE2, "protected override void OnBarClosed()")
     assert "var closed = Bars[ClosedBarIndex()];" in body
     assert "Bars.Last(1)" not in body
+
+
+@pytest.mark.parametrize("src", [ORB, ORB_RE2], ids=["orb", "orb_re2"])
+def test_orb_tick_finalize_uses_the_resolved_closed_bar(src):
+    body = _method(src, "private void TryFinalizeOrFromTick()")
+    assert "var lastClosed = Bars[ClosedBarIndex()];" in body
+    assert "Bars.Last(1)" not in body
+
+
+@pytest.mark.parametrize("src", [ORB, ORB_RE2], ids=["orb", "orb_re2"])
+def test_orb_backfill_starts_at_the_resolved_closed_bar(src):
+    body = _method(src, "private void BackfillOrFromHistory()")
+    assert "for (int i = ClosedBarIndex(); i >= 0; i--)" in body
+    assert "Bars.Count - 2" not in body
+
+
+# --- Turtle / Matrix / AiAgent -----------------------------------------------------------
+
+def test_turtle_channels_use_the_resolved_closed_bar():
+    assert "private int LastClosedIndex => ClosedBarIndex();" in TURTLE
+    assert "Bars.Count - 2" not in TURTLE
+
+
+def test_matrix_evaluates_the_closed_bar_in_onbarclosed():
+    body = _method(MATRIX, "protected override void OnBarClosed()")
+    assert "int index = ClosedBarIndex();" in body
+    assert "var bar = Bars[index];" in body
+    assert "Bars.Count - 2" not in body
+    assert "Bars.Last(1)" not in body
+
+
+def test_ai_agent_evaluates_the_closed_bar_in_onbarclosed():
+    body = _method(AI_AGENT, "protected override void OnBarClosed()")
+    assert "int index = ClosedBarIndex();" in body
+    assert "Bars.Count - 1" not in body
 
 
 # --- MtfChartBot --------------------------------------------------------------------------

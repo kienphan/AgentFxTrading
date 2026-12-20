@@ -26,7 +26,8 @@ def test_actual_csharp_risk_and_reconstruction(filename, tmp_path):
         pytest.skip("dotnet SDK unavailable")
     source = (ROOT / "cBot" / filename).read_text(encoding="utf-8")
     methods = "\n".join(method(source, s) for s in (
-        "private double VolumeForRisk(", "private void FinalizeOr()",
+        "private double VolumeForRisk(", "private int ClosedBarIndex()",
+        "private TimeSpan BarSpan()", "private void FinalizeOr()",
         "private void BackfillOrFromHistory()"))
     program = r'''
 using System;
@@ -36,18 +37,23 @@ class SymbolStub {
     public double NormalizeVolumeInUnits(double v, RoundingMode m) => Math.Floor(v);
 }
 class AccountStub { public double Balance = 10000; }
+class BarStub { public DateTime OpenTime; }
 class BarsStub {
     public DateTime[] OpenTimes;
     public double[] HighPrices, LowPrices;
     public int Count => OpenTimes.Length;
+    public BarStub this[int i] => new BarStub { OpenTime = OpenTimes[i] };
 }
+class ServerStub { public DateTime Time; }
 class Probe {
     SymbolStub Symbol = new SymbolStub(); AccountStub Account = new AccountStub();
+    ServerStub Server = new ServerStub();
     double RiskPerTradePercent = 1, FixedLots = 1, MaxAllowedLots = 5, MaxDollarRiskPerTrade = 100;
     double MinOrWidthPips = 0, _orHigh, _orLow;
     bool _orFinalized, _orHadWindow, _orValid; int _orBarCount;
     DateTime _sessionDate = new DateTime(2026, 1, 5);
     BarsStub Bars;
+    TimeSpan _barSpan = TimeSpan.Zero;
     DateTime SessionOpenUtc(DateTime t) => _sessionDate.AddHours(8);
     DateTime OrWindowEndUtc(DateTime t) => t.AddMinutes(15);
     void Print(string s) { }
@@ -63,6 +69,7 @@ class Probe {
         FixedLots = 0; MaxAllowedLots = 5; MaxDollarRiskPerTrade = 100;
         Check(VolumeForRisk(1, out risk, out refusal) == 100, "dynamic lot");
         var t = _sessionDate.AddHours(8);
+        Server.Time = t.AddMinutes(15).AddSeconds(3);
         Bars = new BarsStub { OpenTimes = new[] { t, t.AddMinutes(5), t.AddMinutes(10), t.AddMinutes(15) },
             HighPrices = new[] { 120.0, 110.0, 111.0, 999.0 },
             LowPrices = new[] { 90.0, 100.0, 101.0, 1.0 } };
@@ -70,6 +77,29 @@ class Probe {
         FinalizeOr();
         Check(_orValid && _orHigh == 120 && _orLow == 90 && _orBarCount == 3,
               "restart must restore earlier closed bars without including forming bar");
+
+        // ClosedBarIndex: a forming bar at the end is stepped back; a closed last bar is kept.
+        _barSpan = TimeSpan.Zero;
+        Bars = new BarsStub { OpenTimes = new[] { t, t.AddMinutes(5), t.AddMinutes(10), t.AddMinutes(15) },
+            HighPrices = new double[4], LowPrices = new double[4] };
+        Check(ClosedBarIndex() == 2, "forming last bar is stepped back");
+        _barSpan = TimeSpan.Zero;
+        Bars = new BarsStub { OpenTimes = new[] { t, t.AddMinutes(5), t.AddMinutes(10) },
+            HighPrices = new double[3], LowPrices = new double[3] };
+        Check(ClosedBarIndex() == 2, "closed last bar is kept when no forming bar is present");
+
+        // Backfill must include the last OR bar when it is the last closed bar in Bars.
+        _barSpan = TimeSpan.Zero;
+        Bars = new BarsStub {
+            OpenTimes = new[] { t.AddMinutes(-15), t },
+            HighPrices = new[] { 130.0, 120.0 },
+            LowPrices = new[] { 80.0, 90.0 } };
+        Server.Time = t.AddMinutes(15).AddSeconds(3);
+        _orFinalized = false; _orHadWindow = false; _orValid = false; _orBarCount = 0;
+        _orHigh = double.MinValue; _orLow = double.MaxValue;
+        FinalizeOr();
+        Check(_orValid && _orHigh == 120 && _orLow == 90 && _orBarCount == 1,
+              "last OR bar kept when cTrader omits the new bar");
     }
     static void Main() { new Probe().Run(); }
 }

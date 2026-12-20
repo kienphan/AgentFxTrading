@@ -561,11 +561,11 @@ namespace cAlgo.Robots
 
         /// <summary>
         /// Finalizes the opening range from a TICK as soon as the chart has a closed bar beyond the
-        /// window. The bar hook arrives one bar late in practice (live DE40 2026-11-04: window
-        /// 08:00-08:15, range announced 08:45), which kept the bot blind for the first 30 minutes
-        /// after the window. Waiting for `lastClosed.OpenTime >= end` is still bar-safe: every bar
-        /// inside the window is final by then, and `FinalizeOr` backfills from Bars if the
-        /// incremental collection missed the window (cold start).
+        /// window (covers a restart or a missed bar hook). `lastClosed` is resolved through
+        /// ClosedBarIndex: depending on the moment, cTrader may or may not already expose the new
+        /// forming bar at the end of Bars. Waiting for `lastClosed.OpenTime >= end` is still
+        /// bar-safe: every bar inside the window is final by then, and `FinalizeOr` backfills from
+        /// Bars if the incremental collection missed the window (cold start).
         /// </summary>
         private void TryFinalizeOrFromTick()
         {
@@ -577,7 +577,7 @@ namespace cAlgo.Robots
             DateTime end = OrWindowEndUtc(sessionOpen);
             if (Server.Time < end) return;              // window still open
 
-            var lastClosed = Bars.Last(1);
+            var lastClosed = Bars[ClosedBarIndex()];
             if (lastClosed.OpenTime < end) return;      // the bar past the window has not closed yet
 
             FinalizeOr();
@@ -621,7 +621,7 @@ namespace cAlgo.Robots
             DateTime open = SessionOpenUtc(_sessionDate);
             DateTime end = OrWindowEndUtc(open);
 
-            for (int i = Bars.Count - 2; i >= 0; i--)
+            for (int i = ClosedBarIndex(); i >= 0; i--)
             {
                 DateTime t = Bars.OpenTimes[i];
                 if (t >= end) continue;
