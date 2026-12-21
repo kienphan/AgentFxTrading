@@ -1151,9 +1151,9 @@
                             <div class="tv-tf-group" role="group" aria-label="Timeframe">
                                 <button type="button" class="tv-tf-btn" data-tf="1" onclick="setTradingViewInterval('1')">1m</button>
                                 <button type="button" class="tv-tf-btn" data-tf="5" onclick="setTradingViewInterval('5')">5m</button>
-                                <button type="button" class="tv-tf-btn active" data-tf="15" onclick="setTradingViewInterval('15')">15m</button>
+                                <button type="button" class="tv-tf-btn" data-tf="15" onclick="setTradingViewInterval('15')">15m</button>
                                 <button type="button" class="tv-tf-btn" data-tf="30" onclick="setTradingViewInterval('30')">30m</button>
-                                <button type="button" class="tv-tf-btn" data-tf="60" onclick="setTradingViewInterval('60')">1h</button>
+                                <button type="button" class="tv-tf-btn active" data-tf="60" onclick="setTradingViewInterval('60')">1h</button>
                                 <button type="button" class="tv-tf-btn" data-tf="240" onclick="setTradingViewInterval('240')">4h</button>
                                 <button type="button" class="tv-tf-btn" data-tf="D" onclick="setTradingViewInterval('D')">1D</button>
                             </div>
@@ -4292,8 +4292,10 @@
             }
         };
 
+        const TV_DEFAULT_INTERVAL = '60';
+        const TV_DEFAULT_BAR_SPACING = 10;
         let currentTvSymbol = 'XAUUSD';
-        let currentTvInterval = '15';
+        let currentTvInterval = TV_DEFAULT_INTERVAL;
         let currentTvBroker = (function(){ try { return localStorage.getItem('preferred_tv_broker') || 'PEPPERSTONE'; } catch(e){ return 'PEPPERSTONE'; } })();
         let isTvModalOpen = false;
         let cachedMarketPrices = {};
@@ -4434,7 +4436,10 @@
             if (!container) return;
             const sym = cleanTradingViewSymbol(symbol);
             const ticker = resolveTradingViewTicker(sym, broker);
-            const tf = interval || currentTvInterval || '15';
+            const tf = interval || currentTvInterval || TV_DEFAULT_INTERVAL;
+            const tvOverrides = {
+                "scalesProperties.barSpacing": TV_DEFAULT_BAR_SPACING
+            };
 
             container.innerHTML = `<div id="tv_chart_inner" style="width:100%; height:100%;"></div>`;
 
@@ -4457,6 +4462,8 @@
                         "save_image": false,
                         "details": true,
                         "hide_volume": true,
+                        "doNotStoreSettings": true,
+                        "overrides": tvOverrides,
                         "disabled_features": [
                             "create_volume_indicator_by_default"
                         ],
@@ -4472,7 +4479,7 @@
             }
 
             // Fallback iframe embed
-            const iframeUrl = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(ticker)}&interval=${encodeURIComponent(tf)}&theme=dark&style=1&timezone=Asia%2FHo_Chi_Minh&locale=vi_VN&toolbar_bg=131722&hide_side_toolbar=0&withdateranges=1&hidevolume=1`;
+            const iframeUrl = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(ticker)}&interval=${encodeURIComponent(tf)}&theme=dark&style=1&timezone=Asia%2FHo_Chi_Minh&locale=vi_VN&toolbar_bg=131722&hide_side_toolbar=0&withdateranges=1&hidevolume=1&doNotStoreSettings=1&overrides=${encodeURIComponent(JSON.stringify(tvOverrides))}`;
             container.innerHTML = `<iframe src="${iframeUrl}" style="width:100%;height:100%;border:none;" allowtransparency="true" scrolling="no" allowfullscreen></iframe>`;
         }
 

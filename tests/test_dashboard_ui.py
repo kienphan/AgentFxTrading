@@ -326,6 +326,19 @@ def test_tradingview_chart_components_in_dashboard():
     assert charts_view != -1 and charts_view < main_close
 
 
+def test_tradingview_chart_defaults_to_1h_and_zoomed_bar_spacing():
+    """TradingView chart defaults to 1h (60) with wider barSpacing override and doNotStoreSettings."""
+    html = client.get("/demo/dashboard").text
+    assert 'class="tv-tf-btn active" data-tf="60"' in html
+    assert 'class="tv-tf-btn active" data-tf="15"' not in html
+    assert "const TV_DEFAULT_INTERVAL = '60';" in html
+    assert "let currentTvInterval = TV_DEFAULT_INTERVAL;" in html
+    assert "const TV_DEFAULT_BAR_SPACING = 10;" in html
+    assert '"scalesProperties.barSpacing": TV_DEFAULT_BAR_SPACING' in html
+    assert '"doNotStoreSettings": true' in html
+    assert 'doNotStoreSettings=1&overrides=' in html
+
+
 def test_dashboard_js_syntax_clean():
     """Rendered dashboard JavaScript must parse with 0 syntax errors."""
     import shutil, subprocess
