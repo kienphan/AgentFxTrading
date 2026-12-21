@@ -220,6 +220,7 @@ class DockerManager:
                 or "aiagentbot started" in l_low
                 or "asianrangejudassweepbot started" in l_low
                 or "[orb] starting" in l_low
+                or "[orb-atv2] starting" in l_low
                 or "starting cbot" in l_low
                 or "flowrsi" in l_low
                 or "[gotobi]" in l_low
@@ -232,6 +233,7 @@ class DockerManager:
                 or ("cbot instance [" in l_low and "stopped" in l_low)
                 or "cbot stopped itself" in l_low
                 or "[orb] stopped on" in l_low
+                or "[orb-atv2] stopped on" in l_low
                 or "[flowrsi] cbot stopped on" in l_low
             ):
                 stopped_idx = idx
