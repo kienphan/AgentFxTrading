@@ -61,3 +61,11 @@ def test_caller_refuses_a_zero_volume():
         "ExecuteTechnicalOrder does not check for a refused (zero) volume and would "
         "send a zero-size order to the broker."
     )
+
+
+def test_dynamic_volume_rounds_down_to_stay_under_risk_cap():
+    body = _method_body("private double CalculateDynamicVolumeInUnits(double slPips)")
+    assert "Symbol.NormalizeVolumeInUnits(targetUnits, RoundingMode.Down)" in body, (
+        "CalculateDynamicVolumeInUnits must round dynamic volume down so it never rounds "
+        "up past MaxRiskPerTradeMoney and triggers false guardrail refusals."
+    )

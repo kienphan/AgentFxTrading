@@ -18,6 +18,20 @@ using cAlgo.API.Internals;
 
 namespace cAlgo.Robots
 {
+    public enum FlowRsiDailyTrendMode
+    {
+        Off = 0,
+        PriceVsMa = 1,
+        MaCross = 2
+    }
+
+    public enum FlowRsiDailyMaType
+    {
+        Ema = 0,
+        Sma = 1,
+        Wma = 2
+    }
+
     [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.FullAccess)]
     public class FlowRSI : Robot
     {
@@ -142,6 +156,26 @@ namespace cAlgo.Robots
 
         [Parameter("Macro Stoch Slowing", Group = "Macro TMS Trend Filter", DefaultValue = 4, MinValue = 1)]
         public int MacroStochSlowing { get; set; }
+        #endregion
+
+        #region Daily Trend Filter (RE2)
+        [Parameter("Daily Trend Filter", Group = "Daily Trend Filter (RE2)", DefaultValue = FlowRsiDailyTrendMode.Off)]
+        public FlowRsiDailyTrendMode DailyTrendFilterMode { get; set; }
+
+        [Parameter("Trend MA TimeFrame", Group = "Daily Trend Filter (RE2)", DefaultValue = "Daily")]
+        public TimeFrame TrendMaTimeFrame { get; set; }
+
+        [Parameter("Daily MA Type", Group = "Daily Trend Filter (RE2)", DefaultValue = FlowRsiDailyMaType.Ema)]
+        public FlowRsiDailyMaType DailyMaType { get; set; }
+
+        [Parameter("Daily MA Fast Length", Group = "Daily Trend Filter (RE2)", DefaultValue = 20, MinValue = 1, MaxValue = 400)]
+        public int DailyMaFastLength { get; set; }
+
+        [Parameter("Daily MA Slow Length", Group = "Daily Trend Filter (RE2)", DefaultValue = 20, MinValue = 1, MaxValue = 400)]
+        public int DailyMaSlowLength { get; set; }
+
+        [Parameter("Daily Trend Buffer (pips)", Group = "Daily Trend Filter (RE2)", DefaultValue = 0.0, MinValue = 0.0)]
+        public double DailyTrendBufferPips { get; set; }
         #endregion
 
         #region Risk Management Engine
@@ -325,6 +359,14 @@ namespace cAlgo.Robots
         private string _lastMacroCrossDir = "none";
         private DateTime _lastMacroCrossBarTime = DateTime.MinValue;
         private DateTime _lockedMacroCrossBarTime = DateTime.MinValue; // the cross behind the confirmed bias
+
+        // Daily / HTF Trend Filter (RE2 port, closed HTF bars only)
+        private Bars _dailyBars;
+        private int _dailyCacheCount = -1;
+        private DateTime _dailyCacheDay = DateTime.MinValue;
+        private int _dailyCacheLastIdx = -1;
+        private double? _dailyMaFast;
+        private double? _dailyMaSlow;
 
         // uvicorn closes an idle keep-alive connection after 5 s, while .NET keeps it pooled for a
         // minute and can reuse it just as the server closes it: "Connection reset by peer" on
@@ -548,6 +590,12 @@ namespace cAlgo.Robots
                     _macroBars = MarketData.GetBars(MacroTimeFrame);
                     _macroEma = Indicators.ExponentialMovingAverage(_macroBars.ClosePrices, MacroEmaPeriod);
                     Print($"[FlowRSI] Initialized Macro TMS on {MacroTimeFrame} for Symbol {SymbolName}.");
+                }
+
+                if (DailyTrendFilterMode != FlowRsiDailyTrendMode.Off)
+                {
+                    _dailyBars = MarketData.GetBars(TrendMaTimeFrame);
+                    Print($"[FlowRSI] Initialized Daily Trend Filter: {DailyTrendFilterMode} on {TrendMaTimeFrame} ({DailyMaType} {DailyMaFastLength}/{DailyMaSlowLength}, buf={DailyTrendBufferPips:F1}p)");
                 }
 
                 // 2. Initialize Equity High-Watermark
@@ -848,6 +896,40 @@ namespace cAlgo.Robots
                 }
             }
 
+            if (DailyTrendFilterMode != FlowRsiDailyTrendMode.Off)
+            {
+                RefreshDailyTrendContext(Server.Time.Date, Bars.OpenTimes[index] + BarSpan());
+                double buf = DailyTrendBufferPips * Symbol.PipSize;
+                bool dailyUp = false;
+                bool dailyDown = false;
+                if (DailyTrendFilterMode == FlowRsiDailyTrendMode.PriceVsMa)
+                {
+                    if (_dailyMaFast.HasValue)
+                    {
+                        dailyUp = currentClose > _dailyMaFast.Value + buf;
+                        dailyDown = currentClose < _dailyMaFast.Value - buf;
+                    }
+                }
+                else if (DailyTrendFilterMode == FlowRsiDailyTrendMode.MaCross)
+                {
+                    if (_dailyMaFast.HasValue && _dailyMaSlow.HasValue)
+                    {
+                        dailyUp = _dailyMaFast.Value > _dailyMaSlow.Value + buf;
+                        dailyDown = _dailyMaFast.Value < _dailyMaSlow.Value - buf;
+                    }
+                }
+                if (buyCandidate && !dailyUp)
+                {
+                    if (ShowLogs) Print($"[Daily Filter] BUY cancelled ({DailyTrendFilterMode}): close={currentClose:F5}, fast={_dailyMaFast:F5}, slow={_dailyMaSlow:F5}");
+                    buyCandidate = false;
+                }
+                if (sellCandidate && !dailyDown)
+                {
+                    if (ShowLogs) Print($"[Daily Filter] SELL cancelled ({DailyTrendFilterMode}): close={currentClose:F5}, fast={_dailyMaFast:F5}, slow={_dailyMaSlow:F5}");
+                    sellCandidate = false;
+                }
+            }
+
             string candidateAction = "NONE";
             string signalReason = "None";
             double currentAtr = _atr.Result[index];
@@ -859,7 +941,10 @@ namespace cAlgo.Robots
             {
                 candidateAction = buyCandidate ? "BUY" : "SELL";
                 string tmsTag = macroTms != null ? $", TMS:{macroTms.bias}({macroTms.bias_source},{macroTms.bars_since_cross}b)" : "";
-                signalReason = $"NestedRSI-SMC ({rsiCrossSignal}, FVG:{(inBullishFvg || inBearishFvg)}, Sweep:{(sweptSsl || sweptBsl)}, Disc:{isDiscount}/Prem:{isPremium}{tmsTag})";
+                string dailyTag = DailyTrendFilterMode != FlowRsiDailyTrendMode.Off
+                    ? $", Daily:{DailyTrendFilterMode}({TrendMaTimeFrame.Name} {DailyMaType}{DailyMaFastLength}{(DailyTrendFilterMode == FlowRsiDailyTrendMode.MaCross ? "/" + DailyMaSlowLength : "")})"
+                    : "";
+                signalReason = $"NestedRSI-SMC ({rsiCrossSignal}, FVG:{(inBullishFvg || inBearishFvg)}, Sweep:{(sweptSsl || sweptBsl)}, Disc:{isDiscount}/Prem:{isPremium}{tmsTag}{dailyTag})";
 
                 // 6. Calculate Technical SL and TP targets
                 double effectiveMinSl = MinSlFloorPips > 0 ? MinSlFloorPips : 15.0;
@@ -1226,6 +1311,114 @@ namespace cAlgo.Robots
             if (close > ema && ema > emaBefore) return "BULLISH";
             if (close < ema && ema < emaBefore) return "BEARISH";
             return "NEUTRAL";
+        }
+
+        private void RefreshDailyTrendContext(DateTime currentDayUtc, DateTime h1BarCloseUtc)
+        {
+            var bars = _dailyBars ?? MarketData.GetBars(TrendMaTimeFrame);
+            _dailyBars = bars;
+            if (bars == null || bars.Count < 2)
+            {
+                _dailyMaFast = null;
+                _dailyMaSlow = null;
+                return;
+            }
+
+            if (TrendMaTimeFrame == TimeFrame.Daily)
+            {
+                if (_dailyCacheCount == bars.Count && _dailyCacheDay == currentDayUtc)
+                    return;
+
+                var closes = new List<double>();
+                for (int i = bars.Count - 2; i >= 0; i--)      // skip the forming bar
+                {
+                    DateTime t = bars.OpenTimes[i];
+                    if (currentDayUtc != DateTime.MinValue && t.Date >= currentDayUtc) continue;
+                    closes.Add(bars.ClosePrices[i]);
+                }
+                closes.Reverse();
+
+                _dailyMaFast = ComputeDailyMa(closes, DailyMaFastLength);
+                _dailyMaSlow = ComputeDailyMa(closes, DailyMaSlowLength);
+                _dailyCacheCount = bars.Count;
+                _dailyCacheDay = currentDayUtc;
+                return;
+            }
+
+            TimeSpan htfSpan = TrendMaTimeFrame == TimeFrame.Hour4
+                ? TimeSpan.FromHours(4)
+                : InferBarSpan(bars);
+
+            int lastClosedIdx = -1;
+            for (int i = bars.Count - 1; i >= 0; i--)
+            {
+                if (bars.OpenTimes[i] + htfSpan <= h1BarCloseUtc)
+                {
+                    lastClosedIdx = i;
+                    break;
+                }
+            }
+            if (lastClosedIdx < 0)
+            {
+                _dailyMaFast = null;
+                _dailyMaSlow = null;
+                return;
+            }
+            if (_dailyCacheCount == bars.Count && _dailyCacheLastIdx == lastClosedIdx)
+                return;
+
+            int start = Math.Max(0, lastClosedIdx - 399);
+            var htfCloses = new List<double>(lastClosedIdx - start + 1);
+            for (int i = start; i <= lastClosedIdx; i++)
+                htfCloses.Add(bars.ClosePrices[i]);
+
+            _dailyMaFast = ComputeDailyMa(htfCloses, DailyMaFastLength);
+            _dailyMaSlow = ComputeDailyMa(htfCloses, DailyMaSlowLength);
+            _dailyCacheCount = bars.Count;
+            _dailyCacheLastIdx = lastClosedIdx;
+        }
+
+        private TimeSpan InferBarSpan(Bars bars)
+        {
+            var span = TimeSpan.MaxValue;
+            for (int i = Math.Max(1, bars.Count - 50); i < bars.Count; i++)
+            {
+                var gap = bars.OpenTimes[i] - bars.OpenTimes[i - 1];
+                if (gap > TimeSpan.Zero && gap < span) span = gap;
+            }
+            return span == TimeSpan.MaxValue ? TimeSpan.FromHours(4) : span;
+        }
+
+        private double? ComputeDailyMa(List<double> values, int length)
+        {
+            if (values == null || length < 1 || values.Count < length) return null;
+            switch (DailyMaType)
+            {
+                case FlowRsiDailyMaType.Sma:
+                {
+                    double sum = 0.0;
+                    for (int i = values.Count - length; i < values.Count; i++) sum += values[i];
+                    return sum / length;
+                }
+                case FlowRsiDailyMaType.Wma:
+                {
+                    double denom = length * (length + 1) / 2.0;
+                    double total = 0.0;
+                    int start = values.Count - length;
+                    for (int i = 0; i < length; i++) total += (i + 1) * values[start + i];
+                    return total / denom;
+                }
+                default:
+                {
+                    double alpha = 2.0 / (length + 1.0);
+                    double ema = 0.0;
+                    for (int i = 0; i < length; i++) ema += values[i];
+                    ema /= length;                                   // Pine seeds the EMA with the SMA
+                    for (int i = length; i < values.Count; i++)
+                        ema = (values[i] - ema) * alpha + ema;
+                    return ema;
+                }
+            }
         }
         #endregion
 
@@ -1846,17 +2039,17 @@ namespace cAlgo.Robots
         {
             if (FixedLots > 0)
             {
-                double fixedUnits = Symbol.NormalizeVolumeInUnits(FixedLots * Symbol.LotSize);
+                double fixedUnits = Symbol.NormalizeVolumeInUnits(FixedLots * Symbol.LotSize, RoundingMode.Down);
                 if (MaxAllowedLots > 0)
                 {
-                    double maxFixedUnits = Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize);
+                    double maxFixedUnits = Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize, RoundingMode.Down);
                     if (fixedUnits > maxFixedUnits) fixedUnits = maxFixedUnits;
                 }
                 if (fixedUnits < Symbol.VolumeInUnitsMin) fixedUnits = Symbol.VolumeInUnitsMin;
                 if (fixedUnits > Symbol.VolumeInUnitsMax) fixedUnits = Symbol.VolumeInUnitsMax;
 
                 double finalFixedRisk = fixedUnits * slPips * (Symbol.PipValue > 0 ? Symbol.PipValue : 1.0);
-                if (finalFixedRisk > MaxRiskPerTradeMoney)
+                if (finalFixedRisk > MaxRiskPerTradeMoney + 1e-6)
                 {
                     Print($"[Guardrail] Entry REFUSED: Fixed {fixedUnits / Symbol.LotSize:F2} lots at {slPips:F1}p risks ${finalFixedRisk:F2}, over MaxRiskPerTradeMoney (${MaxRiskPerTradeMoney:F2}).");
                     return 0;
@@ -1870,10 +2063,10 @@ namespace cAlgo.Robots
             double pipValue = Symbol.PipValue > 0 ? Symbol.PipValue : 1.0;
             double targetUnits = effectiveRiskAmount / (slPips * pipValue);
 
-            double normalizedUnits = Symbol.NormalizeVolumeInUnits(targetUnits);
+            double normalizedUnits = Symbol.NormalizeVolumeInUnits(targetUnits, RoundingMode.Down);
             if (MaxAllowedLots > 0)
             {
-                double maxUnits = Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize);
+                double maxUnits = Symbol.NormalizeVolumeInUnits(MaxAllowedLots * Symbol.LotSize, RoundingMode.Down);
                 if (normalizedUnits > maxUnits) normalizedUnits = maxUnits;
             }
             if (normalizedUnits < Symbol.VolumeInUnitsMin) normalizedUnits = Symbol.VolumeInUnitsMin;
@@ -1881,7 +2074,7 @@ namespace cAlgo.Robots
             // small account trading a large-minimum instrument (US30, BTC, indices) with a wide
             // technical stop. Refuse rather than place an order that breaks MaxRiskPerTradeMoney.
             double finalRisk = normalizedUnits * slPips * pipValue;
-            if (finalRisk > MaxRiskPerTradeMoney)
+            if (finalRisk > MaxRiskPerTradeMoney + 1e-6)
             {
                 Print($"[Guardrail] Entry REFUSED: broker minimum {normalizedUnits / Symbol.LotSize:F2} lots at {slPips:F1}p risks ${finalRisk:F2}, over MaxRiskPerTradeMoney (${MaxRiskPerTradeMoney:F2}).");
                 return 0;

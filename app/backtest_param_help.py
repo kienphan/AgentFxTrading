@@ -148,6 +148,34 @@ FLOWRSI_HELP: Dict[str, str] = {
         "Hệ số làm chậm: %K là trung bình của %K thô qua số nến này, trước khi tính %D.\n"
         "Lớn hơn → Stochastic mượt hơn, ít nhiễu nhưng phản ứng chậm hơn."),
 
+    # --- Daily Trend Filter (RE2) ----------------------------------------------------------------
+    "DailyTrendFilterMode": (
+        "Bộ lọc xu hướng kiểu OrbRE2Bot, chỉ tính trên nến khung lớn đã đóng (không look-ahead):\n"
+        "• Off: tắt hoàn toàn (mặc định để giữ tương thích ngược).\n"
+        "• PriceVsMa: chỉ BUY khi giá đóng cửa > MA nhanh + buffer, chỉ SELL khi < MA nhanh − buffer.\n"
+        "• MaCross: chỉ BUY khi MA nhanh > MA chậm + buffer, chỉ SELL khi MA nhanh < MA chậm − buffer.\n"
+        "Có thể dùng độc lập (tắt Enable Macro TMS Filter) hoặc kết hợp cùng Macro TMS."),
+    "TrendMaTimeFrame": (
+        "Khung thời gian của đường MA trong bộ lọc Daily Trend Filter (RE2), mặc định Daily.\n"
+        "Với Daily, bot bỏ qua nến ngày đang chạy và chỉ dùng các nến D1 đã đóng trước ngày UTC hiện tại; "
+        "với khung nhỏ hơn như Hour4, bot chỉ lấy các nến đã đóng hẳn trước thời điểm đóng nến tín hiệu."),
+    "DailyMaType": (
+        "Loại đường trung bình dùng cho bộ lọc Daily Trend Filter (RE2): Ema (khởi tạo bằng SMA giống "
+        "Pine/OrbRE2Bot), Sma (trung bình đơn giản) hoặc Wma (trọng số tuyến tính).\n"
+        "Mặc định Ema để phản ứng nhanh hơn với xu hướng mới so với Sma."),
+    "DailyMaFastLength": (
+        "Chu kỳ đường MA nhanh trên Trend MA TimeFrame (mặc định 20). Với chế độ PriceVsMa, đây là "
+        "đường MA duy nhất để so với giá đóng cửa; với chế độ MaCross, đường này được so với MA chậm.\n"
+        "Nhỏ hơn → bám giá sát, ít lệnh hơn khi hồi sâu; lớn hơn → mượt và cho nhịp hồi rộng hơn."),
+    "DailyMaSlowLength": (
+        "Chu kỳ đường MA chậm trên Trend MA TimeFrame (mặc định 20). Chỉ được dùng khi Daily Trend Filter "
+        "đặt ở chế độ MaCross để so sánh MA nhanh với MA chậm; ở chế độ PriceVsMa hoặc Off tham số này "
+        "không ảnh hưởng đến tín hiệu."),
+    "DailyTrendBufferPips": (
+        "Vùng đệm trung tính (pip) quanh đường MA/cặp MA trong bộ lọc Daily Trend Filter (RE2).\n"
+        "Giá (PriceVsMa) hoặc MA nhanh (MaCross) phải vượt rõ qua ngưỡng ± buffer mới được phép vào lệnh. "
+        "0 = không dùng vùng đệm; tăng lên giúp tránh nhiễu sát đường MA."),
+
     "FixedLots": (
         "Số lot cố định cho mỗi lệnh (0 = tính lot động theo RiskPercentage).\n"
         "Khi > 0, bot sẽ luôn vào đúng số lot này (ví dụ 0.01 lot), không phụ thuộc vào balance tài khoản.\n"
