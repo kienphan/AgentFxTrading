@@ -264,6 +264,7 @@
                                             {% set is_gotobi = 'gotobi' in b_lower or 'holy' in b_lower %}
                                             {% set is_orb = 'orb' in b_lower and 'tms' not in b_lower %}
                                             {% set is_re2 = 're2' in b_lower %}
+                                            {% set is_atv2 = 'atv2' in b_lower or 'atr_trend' in b_lower %}
                                             {% set is_orderflow = 'orderflow' in b_lower or 'order_flow' in b_lower %}
                                             {% set is_manual = b_lower == 'manual' %}
                                             <div class="bot-cell">
@@ -279,10 +280,8 @@
                                                 <span class="bot-badge bot-badge--gotobi">
                                                     <span class="bot-dot"></span>Gotobi
                                                 </span>
-                                                {% elif is_re2 %}
-                                                <span class="bot-badge bot-badge--re2">
-                                                    <span class="bot-dot"></span>ORB-RE2
-                                                </span>
+                                                {% elif is_re2 %}<span class="bot-badge bot-badge--re2"><span class="bot-dot"></span>ORB-RE2</span>
+                                                {% elif is_atv2 %}<span class="bot-badge bot-badge--atv2"><span class="bot-dot"></span>ORB-V2</span>
                                                 {% elif is_orb %}
                                                 <span class="bot-badge bot-badge--orb">
                                                     <span class="bot-dot"></span>ORB
@@ -392,6 +391,7 @@
                                             {% set is_gotobi = 'gotobi' in b_lower or 'holy' in b_lower %}
                                             {% set is_orb = 'orb' in b_lower and 'tms' not in b_lower %}
                                             {% set is_re2 = 're2' in b_lower %}
+                                            {% set is_atv2 = 'atv2' in b_lower or 'atr_trend' in b_lower %}
                                             {% set is_orderflow = 'orderflow' in b_lower or 'order_flow' in b_lower %}
                                             {% set is_manual = b_lower == 'manual' %}
                                             <div class="bot-cell">
@@ -407,10 +407,8 @@
                                                 <span class="bot-badge bot-badge--gotobi">
                                                     <span class="bot-dot"></span>Gotobi
                                                 </span>
-                                                {% elif is_re2 %}
-                                                <span class="bot-badge bot-badge--re2">
-                                                    <span class="bot-dot"></span>ORB-RE2
-                                                </span>
+                                                {% elif is_re2 %}<span class="bot-badge bot-badge--re2"><span class="bot-dot"></span>ORB-RE2</span>
+                                                {% elif is_atv2 %}<span class="bot-badge bot-badge--atv2"><span class="bot-dot"></span>ORB-V2</span>
                                                 {% elif is_orb %}
                                                 <span class="bot-badge bot-badge--orb">
                                                     <span class="bot-dot"></span>ORB
@@ -1946,11 +1944,12 @@
             const isJ=bl.includes('judas')||bl.includes('asian')||bl.includes('smc');
             const isG=bl.includes('gotobi')||bl.includes('holy');
             const isRe2=bl.includes('re2');
+            const isAtv2=bl.includes('atv2')||bl.includes('atr_trend');
             const isO=bl.includes('orb') && !bl.includes('tms');
             const isOF=bl.includes('orderflow')||bl.includes('order_flow');
             const isM=bl==='manual';
-            const badgeCls = isF ? 'bot-badge--flowrsi' : isJ ? 'bot-badge--judas' : isG ? 'bot-badge--gotobi' : isRe2 ? 'bot-badge--re2' : isO ? 'bot-badge--orb' : isOF ? 'bot-badge--orderflow' : isM ? 'bot-badge--default' : 'bot-badge--tms';
-            const badgeText = isF ? 'FlowRSI' : isJ ? 'Judas SMC' : isG ? 'Gotobi' : isRe2 ? 'ORB-RE2' : isO ? 'ORB' : isOF ? 'OrderFlow' : isM ? 'Manual' : 'TMS+ORB';
+            const badgeCls = isF ? 'bot-badge--flowrsi' : isJ ? 'bot-badge--judas' : isG ? 'bot-badge--gotobi' : isRe2 ? 'bot-badge--re2' : isAtv2 ? 'bot-badge--atv2' : isO ? 'bot-badge--orb' : isOF ? 'bot-badge--orderflow' : isM ? 'bot-badge--default' : 'bot-badge--tms';
+            const badgeText = isF ? 'FlowRSI' : isJ ? 'Judas SMC' : isG ? 'Gotobi' : isRe2 ? 'ORB-RE2' : isAtv2 ? 'ORB-V2' : isO ? 'ORB' : isOF ? 'OrderFlow' : isM ? 'Manual' : 'TMS+ORB';
             const safe=escapeHtml(b);
             return `<div class="bot-cell">
                 <span class="bot-badge ${badgeCls}"><span class="bot-dot"></span>${badgeText}</span>

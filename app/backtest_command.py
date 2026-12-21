@@ -37,8 +37,9 @@ STRATEGY_BY_ALGO = {
     "TurtleBot.algo": "turtle",
     "OrbBot.algo": "orb",
     "OrbRE2Bot.algo": "orb_re2",
+    "OrbAtrTrendV2Bot.algo": "orb_atr_v2",
 }
-SUPPORTED_STRATEGIES = {"flowrsi", "turtle", "orb", "orb_re2"}
+SUPPORTED_STRATEGIES = {"flowrsi", "turtle", "orb", "orb_re2", "orb_atr_v2"}
 UNSUPPORTED_REASON = "Judas/TMS+ORB enter only through the AI; backtest mode not implemented yet"
 DATA_MODES = ("ticks", "m1")
 
@@ -82,6 +83,11 @@ LOCKED_PARAMS: Dict[str, Dict[str, str]] = {
         "ApiUrl": DISABLED_URL,
         "AiReportUrl": DISABLED_URL,
         "CommandPollMs": "0",
+    },
+    # ORB ATR_Trend_v2 is pure rules too (Crabel Stretch + regime + structural Daily Bias).
+    "orb_atr_v2": {
+        "ApiUrl": DISABLED_URL,
+        "AiReportUrl": DISABLED_URL,
     },
 }
 # Never passed to a backtest container, whatever the bot's command says.
