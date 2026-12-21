@@ -2060,7 +2060,8 @@ namespace cAlgo.Robots
                 return false;
             }
 
-            if (TpNextHvn && TryNextHvn(zone, side, entry, out tp))
+            double minTpDistance = MinRR * slDistance;
+            if (TpNextHvn && TryNextHvn(zone, side, entry, minTpDistance, out tp))
             {
                 tp = side == TradeType.Buy
                     ? tp - TpBufferPips * Symbol.PipSize
@@ -2069,8 +2070,8 @@ namespace cAlgo.Robots
             else
             {
                 tp = side == TradeType.Buy
-                    ? entry + MinRR * slDistance
-                    : entry - MinRR * slDistance;
+                    ? entry + minTpDistance
+                    : entry - minTpDistance;
             }
 
             double tpDistance = side == TradeType.Buy ? tp - entry : entry - tp;
@@ -2138,7 +2139,7 @@ namespace cAlgo.Robots
             return false;
         }
 
-        private bool TryNextHvn(Zone zone, TradeType side, double entry, out double hvnPrice)
+        private bool TryNextHvn(Zone zone, TradeType side, double entry, double minTpDistance, out double hvnPrice)
         {
             hvnPrice = 0;
             Dictionary<long, Cell> profile = AggregateProfile(ProfileBars);
@@ -2150,6 +2151,7 @@ namespace cAlgo.Robots
                 return false;
 
             double threshold = TpHvnFactor * median;
+            double tpBuffer = TpBufferPips * Symbol.PipSize;
             long entryLevel = LevelOf(entry);
             long zoneLow = LevelOf(zone.Low);
             long zoneHigh = LevelOf(zone.High);
@@ -2164,9 +2166,13 @@ namespace cAlgo.Robots
                 {
                     if (level <= floor)
                         continue;
+                    double candidate = PriceOf(level);
+                    double netTpDist = (candidate - tpBuffer) - entry;
+                    if (netTpDist <= 0 || netTpDist + 1e-9 < minTpDistance)
+                        continue;
                     if (profile[level].Total >= threshold)
                     {
-                        hvnPrice = PriceOf(level);
+                        hvnPrice = candidate;
                         return true;
                     }
                 }
@@ -2179,9 +2185,13 @@ namespace cAlgo.Robots
                     long level = levels[i];
                     if (level >= ceiling)
                         continue;
+                    double candidate = PriceOf(level);
+                    double netTpDist = entry - (candidate + tpBuffer);
+                    if (netTpDist <= 0 || netTpDist + 1e-9 < minTpDistance)
+                        continue;
                     if (profile[level].Total >= threshold)
                     {
-                        hvnPrice = PriceOf(level);
+                        hvnPrice = candidate;
                         return true;
                     }
                 }

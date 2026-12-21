@@ -145,10 +145,22 @@ def test_three_stop_modes_exist():
 
 
 def test_take_profit_skips_the_zone_and_enforces_rr():
-    assert "private bool TryNextHvn(Zone zone, TradeType side, double entry, out double hvnPrice)" in SOURCE
+    assert "private bool TryNextHvn(Zone zone, TradeType side, double entry, double minTpDistance, out double hvnPrice)" in SOURCE
     assert "if (level <= floor)" in SOURCE
     assert "if (level >= ceiling)" in SOURCE
     assert "if (rr + 1e-9 < MinRR)" in SOURCE
+
+
+def test_try_next_hvn_skips_levels_inside_buffer_or_min_rr():
+    assert "double minTpDistance = MinRR * slDistance;" in SOURCE
+    assert "TryNextHvn(zone, side, entry, minTpDistance, out tp)" in SOURCE
+    start = SOURCE.index("private bool TryNextHvn(")
+    end = SOURCE.index("private double VolumeForRisk(", start)
+    body = SOURCE[start:end]
+    assert "double tpBuffer = TpBufferPips * Symbol.PipSize;" in body
+    assert "double netTpDist = (candidate - tpBuffer) - entry;" in body
+    assert "double netTpDist = entry - (candidate + tpBuffer);" in body
+    assert body.count("if (netTpDist <= 0 || netTpDist + 1e-9 < minTpDistance)") == 2
 
 
 def test_sizing_uses_pip_value_and_dollar_cap():
