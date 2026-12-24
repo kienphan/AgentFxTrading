@@ -291,9 +291,9 @@ def test_dashboard_orb_v2_badge_takes_precedence_over_plain_orb():
     for pos in orb_branches:
         preceding = template[max(0, pos - 400):pos]
         assert "{% elif is_re2 %}" in preceding and "ORB-RE2" in preceding
-        assert "{% elif is_atv2 %}" in preceding and "ORB-V2" in preceding
+        assert "{% elif is_atv2 %}" in preceding and "OrbATV2" in preceding
         assert preceding.index("{% elif is_re2 %}") < preceding.index("{% elif is_atv2 %}")
 
     assert "const isAtv2=bl.includes('atv2')||bl.includes('atr_trend');" in template
     assert ": isAtv2 ? 'bot-badge--atv2' :" in template
-    assert ": isAtv2 ? 'ORB-V2' :" in template
+    assert ": isAtv2 ? 'OrbATV2' :" in template
